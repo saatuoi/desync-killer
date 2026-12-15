@@ -1,2 +1,61 @@
-# desync-killer
-An app that can help fight off terrible network desync.
+# Desync Killer
+
+A small Windows app for understanding and diagnosing **network desync and rubber-banding** in online games.
+
+It does two things:
+
+1. **Shows how desync happens, and how netcode fixes it.** Simulated networks with adjustable latency, jitter, packet loss and clock drift, side by side with the techniques real games use (clock sync, prediction, reconciliation, input redundancy, smoothing).
+2. **Checks your real connection.** It pings a server while you play and tells you whether your connection is the likely cause of rubber-banding.
+
+> Desync Killer does **not** change how your game works or how it talks to its server. Nothing can fix a game's netcode from outside the game. What it can do is show you what's going wrong so you fix the right thing: Wi-Fi, uploads hogging your connection, your router, or your internet provider.
+
+## The three tabs
+
+| Tab | What it shows |
+|---|---|
+| **Desync sim** | A host moves a marker around a track. A naive client and a fixed client follow it over a simulated network. Toggle five fixes and watch desync drop. |
+| **Me vs Server** | Your player ("Me") against where the server thinks you are. Play it with **WASD / arrow keys + Space** to dodge, or let the bot play. Every time the server pulls you back, a "PULLED BACK" arrow shows how far. |
+| **Rubber-band check** | Pings a real server 4 times a second for 1–10 minutes and graphs lag spikes and lost packets, then explains the likely cause in plain words. Run it *while you play*. |
+
+## Build and run (Windows 10 / 11)
+
+No downloads or installs are needed. It uses the C# compiler that ships with Windows (.NET Framework 4).
+
+1. Download this repository (green **Code** button → **Download ZIP**) and unzip it.
+2. Double-click **`build.bat`**.
+3. The app is built to `dist\DesyncKiller.exe` and opens. After that you can just run the .exe, or pin it to your taskbar.
+
+If Windows shows *"Windows protected your PC"*, click **More info → Run anyway**. That appears for any downloaded .bat file.
+
+If the build says the compiler wasn't found, turn on **.NET Framework 4.8 Advanced Services** in *Turn Windows features on or off*, then run `build.bat` again.
+
+Settings are saved in `%APPDATA%\DesyncKiller\settings.txt`.
+
+## Web version
+
+`web/index.html` is a browser version of the **Desync sim** tab. Open it in any browser. Browsers can't send real pings, so it doesn't include the connection check.
+
+## What the numbers mean
+
+Rough guide for online games:
+
+| | Good | Rubber-banding likely |
+|---|---|---|
+| Packet loss | 0% (under 1% is OK) | 2% or more, or losses in bursts |
+| Jitter | under 20 ms | over 30 ms |
+| Ping | under 80 ms | over 150 ms, or big spikes |
+
+Common fixes, roughly in order of impact: use an Ethernet cable instead of Wi-Fi; pause cloud backups, syncing and big uploads while playing; turn on SQM / Smart Queue (bufferbloat control) in your router; pick the closest server region and turn off VPNs; keep your frame rate steady.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `DesyncKiller.cs` | The whole app (C# 5, WinForms) |
+| `build.bat` | Compiles the app and launches it |
+| `DesyncKiller.ico` | App icon, built into the .exe |
+| `web/index.html` | Browser version of the desync simulator |
+
+## License
+
+MIT. See [LICENSE](LICENSE).

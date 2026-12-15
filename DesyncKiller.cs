@@ -1,0 +1,1250 @@
+// Desync Killer - Windows desktop app
+// Simulates network desync between a host and two clients (naive vs fixed)
+// and can ping a real server to load your actual latency, jitter and loss.
+// Build with build.bat (uses the C# compiler that ships with Windows).
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using System.Reflection;
+
+[assembly: AssemblyTitle("Desync Killer")]
+[assembly: AssemblyProduct("Desync Killer")]
+[assembly: AssemblyDescription("Network desync simulator and ping tester")]
+[assembly: AssemblyVersion("1.2.0.0")]
+
+class Snap { public int Seq; public double T, Th, W, A; }
+class Ev { public double When; public Action Fn; }
+class Sample { public double T, N, F; }
+class PingS { public double Rtt, Off; }
+
+class Sim
+{
+    public double Lat = 70, Jit = 30, Loss = 2, Rate = 20, Off = 150, Drift = 4;
+    public bool Sync = true, Stale = true, Pred = true, Red = true, Smooth = true;
+    public const double W = 2 * Math.PI / 6000; // mean angular speed, rad per ms
+
+    readonly Random rng = new Random();
+    public double T, Th;
+    List<Ev> ev; int seq; List<Snap> hist; double nextSend, nextPing;
+    public double NvTh; public bool NvOk;
+    public Snap Latest; double fxOff; List<PingS> pings; double corr; double? lastTarget;
+    public double Disp; public List<double> Jumps; public List<Sample> Samples;
+
+    public Sim() { Reset(); }
+
+    public void Reset()
+    {
+        T = 0; Th = 0; ev = new List<Ev>(); seq = 0; hist = new List<Snap>(); nextSend = 0; nextPing = 0;
+        NvTh = 0; NvOk = false; Latest = null; fxOff = 0; pings = new List<PingS>(); corr = 0; lastTarget = null;
+        Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
+    }
+
+    public static double Omega(double t) { return W * (1 + 0.6 * Math.Sin(t * 0.0013) + 0.35 * Math.Sin(t * 0.0037 + 1)); }
+    double Clock(double x) { return x + Off + Drift * x / 1000; }
+    public double Delay()
+    {
+        double g = rng.NextDouble() + rng.NextDouble() + rng.NextDouble();
+        g = (g - 1.5) / 0.5;
+        return Math.Max(0.5, Lat + Math.Abs(g) * Jit);
+    }
+    public bool Lost() { return rng.NextDouble() * 100 < Loss; }
+    void At(double when, Action fn)
+    {
+        int i = ev.Count;
+        while (i > 0 && ev[i - 1].When > when) i--;
+        ev.Insert(i, new Ev { When = when, Fn = fn });
+    }
+
+    void OnFixed(List<Snap> snaps)
+    {
+        int n = Red ? snaps.Count : 1;
+        for (int i = n - 1; i >= 0; i--) // oldest first, newest last
+        {
+            Snap s = snaps[i];
+            if (Stale && Latest != null && s.Seq <= Latest.Seq) continue;
+            Latest = s;
+        }
+    }
+
+    void HostSend()
+    {
+        Snap s = new Snap { Seq = ++seq, T = T, Th = Th, W = Omega(T), A = (Omega(T + 1) - Omega(T - 1)) / 2 };
+        hist.Insert(0, s);
+        if (hist.Count > 3) hist.RemoveAt(3);
+        List<Snap> snaps = new List<Snap>(hist);
+        if (Lost()) return;
+        At(T + Delay(), () => { NvTh = snaps[0].Th; NvOk = true; OnFixed(snaps); });
+    }
+
+    void DoPing()
+    {
+        double c1 = Clock(T);
+        if (Lost()) return;
+        At(T + Delay(), () =>
+        {
+            double hostT = T;
+            if (Lost()) return;
+            At(T + Delay(), () =>
+            {
+                double c2 = Clock(T);
+                pings.Add(new PingS { Rtt = c2 - c1, Off = hostT - (c1 + c2) / 2 });
+                if (pings.Count > 6) pings.RemoveAt(0);
+                PingS best = pings[0];
+                foreach (PingS p in pings) if (p.Rtt < best.Rtt) best = p;
+                fxOff = best.Off;
+            });
+        });
+    }
+
+    public void Step(double h)
+    {
+        T += h; Th += Omega(T) * h;
+        while (T >= nextSend) { HostSend(); nextSend += 1000 / Rate; }
+        while (T >= nextPing) { DoPing(); nextPing += 500; }
+        while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
+    }
+
+    double? FixedTarget()
+    {
+        Snap s = Latest;
+        if (s == null) return null;
+        if (!Pred) return s.Th;
+        double hostNow = Clock(T) + (Sync ? fxOff : 0);
+        double age = Math.Max(-200, Math.Min(hostNow - s.T, 3000));
+        return s.Th + s.W * age + 0.5 * s.A * age * age;
+    }
+
+    public void Frame(double dt)
+    {
+        double? target = FixedTarget();
+        if (target.HasValue)
+        {
+            if (lastTarget.HasValue)
+            {
+                double extra = (target.Value - lastTarget.Value) - Omega(T) * dt;
+                if (Math.Abs(extra) > W * 15) { Jumps.Add(T); if (Smooth) corr -= extra; }
+            }
+            lastTarget = target;
+            corr *= Smooth ? Math.Exp(-dt / 100) : 0;
+            Disp = target.Value + corr;
+        }
+        if (NvOk || Latest != null)
+            Samples.Add(new Sample { T = T, N = Math.Abs(NvTh - Th) / W, F = Math.Abs(Disp - Th) / W });
+        while (Samples.Count > 0 && Samples[0].T < T - 15000) Samples.RemoveAt(0);
+        while (Jumps.Count > 0 && Jumps[0] < T - 10000) Jumps.RemoveAt(0);
+    }
+}
+
+// ---------- Me vs Server: client prediction, server authority, reconciliation ----------
+class Inp { public int Seq; public double Dx, Dy, Dt; public bool Dash; }
+class SrvState { public double X, Y; public int Ack; }
+
+class MvS
+{
+    public const double AW = 800, AH = 500, Speed = 0.24; // arena units, units per ms
+    const double InDt = 1000.0 / 60;
+    readonly Sim p; readonly Random rng = new Random();
+    List<Ev> ev;
+    public double T;
+    public double Cx, Cy, VisX, VisY;          // client predicted position + visual smoothing offset
+    public double Sx, Sy; int sLast;           // server's authoritative copy of you
+    SortedDictionary<int, Inp> pending; double gapSince;
+    List<Inp> hist, sent; int seq, cliAck;
+    double nextIn, nextState, dashUntil, botUntil, botDx, botDy;
+    public bool Reconcile = true, InRed = true, Smooth = true, Auto = true;
+    public int Copies = 3;                    // how many recent inputs each packet carries
+    public double KDx, KDy; public bool KDash, Manual;
+    public int Dropped;
+    public List<double[]> Pulls;               // {time, size}
+    public List<double[]> Gaps;                // {time, gap}
+    public double FlashT = -1e9, FX0, FY0, FX1, FY1;
+
+    public MvS(Sim p) { this.p = p; Reset(); }
+
+    public void Reset()
+    {
+        ev = new List<Ev>(); T = 0;
+        Cx = Sx = AW / 2; Cy = Sy = AH / 2; VisX = VisY = 0; sLast = 0;
+        pending = new SortedDictionary<int, Inp>(); gapSince = -1;
+        hist = new List<Inp>(); sent = new List<Inp>(); seq = 0; cliAck = -1;
+        nextIn = nextState = dashUntil = botUntil = 0; botDx = botDy = 0;
+        Dropped = 0; Pulls = new List<double[]>(); Gaps = new List<double[]>(); FlashT = -1e9;
+    }
+
+    void At(double when, Action fn)
+    {
+        int i = ev.Count;
+        while (i > 0 && ev[i - 1].When > when) i--;
+        ev.Insert(i, new Ev { When = when, Fn = fn });
+    }
+
+    static void Apply(ref double x, ref double y, Inp i)
+    {
+        double sp = Speed * (i.Dash ? 3 : 1);
+        x = Math.Max(20, Math.Min(AW - 20, x + i.Dx * sp * i.Dt));
+        y = Math.Max(20, Math.Min(AH - 20, y + i.Dy * sp * i.Dt));
+    }
+
+    void InputTick()
+    {
+        double dx = 0, dy = 0; bool dashEdge = false;
+        if (Manual) { dx = KDx; dy = KDy; dashEdge = KDash; KDash = false; }
+        else if (Auto)
+        {
+            if (T >= botUntil)
+            {
+                int d = rng.Next(9);
+                botDx = d < 8 ? Math.Cos(d * Math.PI / 4) : 0; botDy = d < 8 ? Math.Sin(d * Math.PI / 4) : 0;
+                if (Cx < 120) botDx = Math.Abs(botDx); if (Cx > AW - 120) botDx = -Math.Abs(botDx);
+                if (Cy < 100) botDy = Math.Abs(botDy); if (Cy > AH - 100) botDy = -Math.Abs(botDy);
+                botUntil = T + 350 + rng.NextDouble() * 750;
+                dashEdge = rng.NextDouble() < 0.3;
+            }
+            dx = botDx; dy = botDy;
+        }
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len > 0) { dx /= len; dy /= len; }
+        if (dashEdge) dashUntil = T + 150;
+        Inp inp = new Inp { Seq = ++seq, Dx = dx, Dy = dy, Dt = InDt, Dash = T < dashUntil };
+        Apply(ref Cx, ref Cy, inp);
+        hist.Add(inp);
+        sent.Add(inp); while (sent.Count > Math.Max(1, Copies)) sent.RemoveAt(0);
+        List<Inp> pk = InRed ? new List<Inp>(sent) : new List<Inp> { inp };
+        if (p.Lost()) return;
+        At(T + p.Delay(), () =>
+        {
+            foreach (Inp i in pk)
+                if (i.Seq > sLast && !pending.ContainsKey(i.Seq)) pending[i.Seq] = i;
+        });
+    }
+
+    void ServerProcess()
+    {
+        while (true)
+        {
+            Inp next;
+            if (pending.TryGetValue(sLast + 1, out next))
+            {
+                pending.Remove(sLast + 1); Apply(ref Sx, ref Sy, next); sLast++; gapSince = -1; continue;
+            }
+            if (pending.Count == 0) break;
+            if (gapSince < 0) gapSince = T;
+            if (T - gapSince > 60) // server stops waiting for missing inputs: those moves are lost
+            {
+                int mn = 0; foreach (int k in pending.Keys) { mn = k; break; }
+                Dropped += mn - sLast - 1; sLast = mn - 1; gapSince = -1; continue;
+            }
+            break;
+        }
+    }
+
+    void SendState()
+    {
+        SrvState st = new SrvState { X = Sx, Y = Sy, Ack = sLast };
+        if (p.Lost()) return;
+        At(T + p.Delay(), () => ClientRecv(st));
+    }
+
+    void ClientRecv(SrvState st)
+    {
+        if (st.Ack < cliAck) return; // older than what we already have
+        cliAck = st.Ack;
+        double ox = Cx + VisX, oy = Cy + VisY, nx = st.X, ny = st.Y;
+        hist.RemoveAll(i => i.Seq <= st.Ack);
+        if (Reconcile) foreach (Inp i in hist) Apply(ref nx, ref ny, i);
+        Cx = nx; Cy = ny;
+        double dx = ox - Cx, dy = oy - Cy, mag = Math.Sqrt(dx * dx + dy * dy);
+        if (mag > 18) { Pulls.Add(new[] { T, mag }); FlashT = T; FX0 = ox; FY0 = oy; FX1 = Cx; FY1 = Cy; }
+        if (Smooth) { VisX = dx; VisY = dy; } else { VisX = VisY = 0; }
+    }
+
+    public void Step(double h)
+    {
+        T += h;
+        while (T >= nextIn) { InputTick(); nextIn += InDt; }
+        ServerProcess();
+        while (T >= nextState) { SendState(); nextState += 1000 / p.Rate; }
+        while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
+    }
+
+    public void Frame(double dt)
+    {
+        double k = Smooth ? Math.Exp(-dt / 120) : 0;
+        VisX *= k; VisY *= k;
+        double gx = Cx + VisX - Sx, gy = Cy + VisY - Sy;
+        Gaps.Add(new[] { T, Math.Sqrt(gx * gx + gy * gy) });
+        while (Gaps.Count > 0 && Gaps[0][0] < T - 10000) Gaps.RemoveAt(0);
+        while (Pulls.Count > 0 && Pulls[0][0] < T - 60000) Pulls.RemoveAt(0);
+    }
+}
+
+// ---------- Rubber-band check: long real ping monitor ----------
+class RBCheck
+{
+    public readonly List<double> Rtt = new List<double>(); // -1 = lost
+    public volatile bool Running;
+    public int Total;
+    public string Host = "";
+    public readonly object Lk = new object();
+
+    public void Start(string host, int seconds, Action done)
+    {
+        lock (Lk) Rtt.Clear();
+        Host = host; Total = seconds * 4; Running = true;
+        Thread th = new Thread(() =>
+        {
+            using (Ping p = new Ping())
+            {
+                Stopwatch w = Stopwatch.StartNew();
+                for (int i = 0; i < Total && Running; i++)
+                {
+                    double r = -1;
+                    try { PingReply rep = p.Send(Host, 1000); if (rep.Status == IPStatus.Success) r = rep.RoundtripTime; } catch { }
+                    lock (Lk) Rtt.Add(r);
+                    int wait = (int)((i + 1) * 250 - w.ElapsedMilliseconds);
+                    if (wait > 0) Thread.Sleep(wait);
+                }
+            }
+            Running = false;
+            done();
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+}
+
+class DBPanel : Panel
+{
+    public DBPanel() { DoubleBuffered = true; ResizeRedraw = true; }
+}
+
+class MainForm : Form
+{
+    // dark theme
+    static readonly Color BG = Color.FromArgb(14, 14, 14), Ink = Color.FromArgb(242, 242, 242), RedC = Color.FromArgb(255, 46, 84),
+        Grey = Color.FromArgb(150, 150, 150), LineC = Color.FromArgb(44, 44, 44), Field = Color.FromArgb(32, 32, 32);
+
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr hwnd, string app, string idList);
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try { int on = 1; if (DwmSetWindowAttribute(Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(Handle, 19, ref on, 4); } catch { }
+    }
+
+    static readonly string[] SKey = { "lat", "jit", "loss", "rate", "off", "drift" };
+    static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
+    static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
+    static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
+    static readonly int[] SMax = { 1500, 500, 30, 60, 2000, 50 };
+    static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
+
+    static readonly string[] FKey = { "sync", "stale", "pred", "red", "smooth" };
+    static readonly string[] FName = { "Clock sync", "Drop stale packets", "Prediction", "Redundancy", "Smooth corrections" };
+    static readonly string[] FDesc = {
+        "NTP-style pings estimate the host clock, so the age of each update is known",
+        "Sequence numbers ignore late, out-of-order updates",
+        "Dead reckoning projects the last update forward to now",
+        "Each packet repeats the last 2 snapshots, so one loss costs nothing",
+        "Blends corrections over ~100 ms so the marker never jumps" };
+
+    static readonly string[] PName = { "LAN", "Home Wi-Fi", "4G mobile", "Bad Wi-Fi", "Satellite" };
+    static readonly double[,] PVal = { { 2, 1, 0 }, { 25, 10, 1 }, { 70, 30, 2 }, { 120, 70, 8 }, { 300, 40, 3 } };
+
+    readonly Sim sim = new Sim();
+    float S = 1f;
+    DBPanel track, chart;
+    Label nAvg, nP95, fAvg, fP95, gain, jumps, headline, status;
+    readonly Dictionary<string, TrackBar> bars = new Dictionary<string, TrackBar>();
+    readonly Dictionary<string, Label> vals = new Dictionary<string, Label>();
+    readonly Dictionary<string, CheckBox> checks = new Dictionary<string, CheckBox>();
+    Button pauseBtn, pingBtn; TextBox hostBox;
+    bool paused, loading;
+    readonly Stopwatch sw = Stopwatch.StartNew();
+    double lastMs, acc; int statTick;
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly string settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DesyncKiller", "settings.txt");
+    readonly string oldSettingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DesyncMinimizer", "settings.txt");
+
+    int Px(float v) { return (int)Math.Round(v * S); }
+
+    // ---------- modes ----------
+    int mode;
+    MvS mvs;
+    readonly RBCheck rb = new RBCheck();
+    Control view0, view1, view2;
+    FlowLayoutPanel gNet, gFix0, gActs, gTest0, gFix1, gRB;
+    Button[] modeBtns;
+    DBPanel arena, rbGraph;
+    Label mvHead, mvPulls, mvBig, mvGap, mvDrop, rbHead, rbStats, rbVerdict;
+    Button rbBtn; TextBox rbHost; ComboBox rbDur;
+    readonly Dictionary<string, CheckBox> checks1 = new Dictionary<string, CheckBox>();
+
+    static readonly string[] MKey = { "rec", "inred", "msmooth", "auto" };
+    static readonly string[] MName = { "Reconciliation", "Repeat recent inputs", "Smooth corrections", "Auto-dodge bot" };
+    static readonly string[] MDesc = {
+        "When the server's answer arrives, replay your moves it hasn't seen yet instead of snapping back",
+        "Every packet repeats your recent inputs, so a lost packet doesn't lose your dodge. More copies survive longer loss bursts",
+        "Blends small corrections over ~120 ms instead of teleporting you",
+        "Moves and dodges for you. Use WASD or the arrow keys + Space to play yourself" };
+
+    public MainForm()
+    {
+        using (Graphics g = CreateGraphics()) S = g.DpiX / 96f;
+        mvs = new MvS(sim);
+        Text = "Desync Killer";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        BackColor = BG; ForeColor = Ink;
+        Font = new Font("Segoe UI", 9.5f);
+        ClientSize = new Size(Px(1200), Px(800));
+        MinimumSize = new Size(Px(860), Px(620));
+        StartPosition = FormStartPosition.CenterScreen;
+
+        LoadSettings();
+
+        TableLayoutPanel root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Padding = new Padding(Px(16), 0, Px(8), Px(10)) };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(440)));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        Panel host = new Panel { Dock = DockStyle.Fill };
+        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2();
+        host.Controls.Add(view0); host.Controls.Add(view1); host.Controls.Add(view2);
+        root.Controls.Add(host, 0, 0);
+
+        FlowLayoutPanel side = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(12), Px(4), 0, 0) };
+        side.HandleCreated += (s, e) => { try { SetWindowTheme(side.Handle, "DarkMode_Explorer", null); } catch { } };
+        root.Controls.Add(side, 1, 0);
+        BuildSide(side);
+
+        Panel header = new Panel { Dock = DockStyle.Top, Height = Px(92), Padding = new Padding(Px(16), Px(10), Px(16), 0) };
+        header.Paint += (s, e) => { using (SolidBrush b = new SolidBrush(RedC)) e.Graphics.FillRectangle(b, 0, 0, header.Width, Px(4)); };
+        Label title = new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true, Location = new Point(Px(14), Px(12)) };
+        FlowLayoutPanel tabs = new FlowLayoutPanel { AutoSize = true, Location = new Point(Px(18), Px(56)), WrapContents = false };
+        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check" };
+        modeBtns = new Button[3];
+        for (int i = 0; i < 3; i++)
+        {
+            int idx = i;
+            Button b = Btn(tn[i]);
+            b.FlatAppearance.BorderSize = 1;
+            b.MinimumSize = new Size(0, Px(30));
+            b.Click += (s, e) => SetMode(idx);
+            modeBtns[i] = b; tabs.Controls.Add(b);
+        }
+        header.Controls.Add(title); header.Controls.Add(tabs);
+
+        Controls.Add(root);
+        Controls.Add(header);
+
+        SyncUI();
+        SetMode(Math.Max(0, Math.Min(2, Program.StartMode)));
+        timer.Interval = 15;
+        timer.Tick += Tick;
+        timer.Start();
+    }
+
+    Control BuildView0()
+    {
+        TableLayoutPanel v = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        v.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        v.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
+        v.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
+        v.Controls.Add(new Label { Text = "Grey ring = true position (host).  Red = naive client.  White = fixed client.  All traffic here is simulated.", ForeColor = Grey, AutoSize = true }, 0, 0);
+        track = new DBPanel { Dock = DockStyle.Fill, BackColor = BG };
+        track.Paint += PaintTrack;
+        v.Controls.Add(track, 0, 1);
+
+        Panel bottom = new Panel { Dock = DockStyle.Fill };
+        chart = new DBPanel { Dock = DockStyle.Fill, BackColor = BG };
+        chart.Paint += PaintChart;
+        TableLayoutPanel statsRow = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 3, RowCount = 1, AutoSize = true };
+        for (int i = 0; i < 3; i++) statsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3f));
+        statsRow.Controls.Add(MakeStat("Naive client, avg desync", RedC, out nAvg, out nP95), 0, 0);
+        statsRow.Controls.Add(MakeStat("Fixed client, avg desync", Ink, out fAvg, out fP95), 1, 0);
+        statsRow.Controls.Add(MakeStat("Desync removed", Ink, out gain, out jumps), 2, 0);
+        headline = new Label { Dock = DockStyle.Top, AutoSize = false, Height = Px(40), Text = "Measuring desync...", Font = new Font("Segoe UI", 15f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
+        bottom.Controls.Add(chart); bottom.Controls.Add(statsRow); bottom.Controls.Add(headline);
+        v.Controls.Add(bottom, 0, 2);
+        return v;
+    }
+
+    Control BuildView1()
+    {
+        Panel v = new Panel { Dock = DockStyle.Fill };
+        arena = new DBPanel { Dock = DockStyle.Fill, BackColor = BG };
+        arena.Paint += PaintArena;
+        TableLayoutPanel statsRow = new TableLayoutPanel { Dock = DockStyle.Bottom, ColumnCount = 3, RowCount = 1, AutoSize = true };
+        for (int i = 0; i < 3; i++) statsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.3f));
+        Label d1, d2;
+        statsRow.Controls.Add(MakeStat("Pull-backs per minute", RedC, out mvPulls, out d1), 0, 0);
+        statsRow.Controls.Add(MakeStat("Biggest pull-back", Ink, out mvBig, out d2), 1, 0);
+        statsRow.Controls.Add(MakeStat("You vs server, avg gap", Ink, out mvGap, out mvDrop), 2, 0);
+        d1.Text = "jumps bigger than 75 ms"; d2.Text = "in the last minute";
+        mvHead = new Label { Dock = DockStyle.Top, AutoSize = false, Height = Px(64), Font = new Font("Segoe UI", 13f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft,
+            Text = "Red = what you see.  Pink = where the server has you.  Watch what happens when you dodge." };
+        v.Controls.Add(arena); v.Controls.Add(statsRow); v.Controls.Add(mvHead);
+        return v;
+    }
+
+    Control BuildView2()
+    {
+        Panel v = new Panel { Dock = DockStyle.Fill };
+        rbGraph = new DBPanel { Dock = DockStyle.Fill, BackColor = BG };
+        rbGraph.Paint += PaintRB;
+        rbStats = new Label { Dock = DockStyle.Bottom, AutoSize = false, Height = Px(64), ForeColor = Grey, Font = new Font("Segoe UI", 10.5f) };
+        rbVerdict = new Label { Dock = DockStyle.Bottom, AutoSize = false, Height = Px(84), Font = new Font("Segoe UI", 11f) };
+        rbHead = new Label { Dock = DockStyle.Top, AutoSize = false, Height = Px(64), Font = new Font("Segoe UI", 15f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft,
+            Text = "Start a check, then go play. It pings 4 times a second and catches the spikes and loss bursts that cause rubber-banding." };
+        v.Controls.Add(rbGraph); v.Controls.Add(rbVerdict); v.Controls.Add(rbStats); v.Controls.Add(rbHead);
+        return v;
+    }
+
+    Panel MakeStat(string caption, Color col, out Label big, out Label small)
+    {
+        Panel p = new Panel { Dock = DockStyle.Fill, Height = Px(96), Margin = new Padding(0, 0, Px(12), 0) };
+        Label cap = new Label { Text = caption, ForeColor = Grey, Dock = DockStyle.Top, Height = Px(22) };
+        big = new Label { Text = "-", ForeColor = col, Font = new Font("Segoe UI", 26f, FontStyle.Bold), Dock = DockStyle.Top, Height = Px(50) };
+        small = new Label { Text = "", ForeColor = Grey, Dock = DockStyle.Top, Height = Px(22) };
+        p.Controls.Add(small); p.Controls.Add(big); p.Controls.Add(cap);
+        p.Paint += (s, e) => { using (Pen pen = new Pen(LineC)) e.Graphics.DrawLine(pen, 0, 0, p.Width, 0); };
+        return p;
+    }
+
+    Label Heading(string t)
+    {
+        return new Label { Text = t, Font = new Font("Segoe UI", 13f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(12), 0, Px(6)) };
+    }
+
+    Button Btn(string t)
+    {
+        Button b = new Button { Text = t, AutoSize = true, FlatStyle = FlatStyle.Flat, BackColor = BG, MinimumSize = new Size(0, Px(34)), Margin = new Padding(0, 0, Px(6), Px(6)), Cursor = Cursors.Hand };
+        b.ForeColor = Ink;
+        b.FlatAppearance.BorderColor = Ink;
+        b.FlatAppearance.BorderSize = 2;
+        b.FlatAppearance.MouseOverBackColor = Color.FromArgb(40, 40, 40);
+        b.FlatAppearance.MouseDownBackColor = Color.FromArgb(64, 64, 64);
+        return b;
+    }
+
+    FlowLayoutPanel Group()
+    {
+        return new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = new Padding(0) };
+    }
+
+    Label Note(string t, int W)
+    {
+        return new Label { Text = t, ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0) };
+    }
+
+    void BuildSide(FlowLayoutPanel side)
+    {
+        int W = Px(400);
+        ToolTip tip = new ToolTip();
+
+        // network (shared by both simulations)
+        gNet = Group();
+        gNet.Controls.Add(Heading("Network"));
+        FlowLayoutPanel presets = new FlowLayoutPanel { AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(0, 0, 0, Px(6)) };
+        for (int i = 0; i < PName.Length; i++)
+        {
+            int idx = i;
+            Button b = Btn(PName[i]);
+            b.FlatAppearance.BorderSize = 1;
+            b.Click += (s, e) => { sim.Lat = PVal[idx, 0]; sim.Jit = PVal[idx, 1]; sim.Loss = PVal[idx, 2]; SyncUI(); SaveSettings(); };
+            presets.Controls.Add(b);
+        }
+        gNet.Controls.Add(presets);
+        for (int i = 0; i < SKey.Length; i++)
+        {
+            int idx = i;
+            Panel row = new Panel { Width = W, Height = Px(38), Margin = new Padding(0) };
+            Label name = new Label { Text = SName[i], AutoSize = false, Width = Px(105), Height = Px(30), Location = new Point(0, Px(4)), TextAlign = ContentAlignment.MiddleLeft };
+            TrackBar tb = new TrackBar { Minimum = SMin[i] * SScale[i], Maximum = SMax[i] * SScale[i], TickStyle = TickStyle.None, AutoSize = false, Width = Px(215), Height = Px(32), Location = new Point(Px(105), Px(4)), BackColor = BG };
+            Label v = new Label { AutoSize = false, Width = Px(80), Height = Px(30), Location = new Point(Px(320), Px(4)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+            tb.ValueChanged += (s, e) =>
+            {
+                if (loading) return;
+                SetVal(SKey[idx], (double)tb.Value / SScale[idx]);
+                vals[SKey[idx]].Text = Fmt(GetVal(SKey[idx])) + " " + SUnit[idx];
+                SaveSettings();
+            };
+            row.Controls.Add(name); row.Controls.Add(tb); row.Controls.Add(v);
+            bars[SKey[i]] = tb; vals[SKey[i]] = v;
+            gNet.Controls.Add(row);
+        }
+        side.Controls.Add(gNet);
+
+        // fixes for the desync sim
+        gFix0 = Group();
+        gFix0.Controls.Add(Heading("Fixes on the fixed client"));
+        for (int i = 0; i < FKey.Length; i++)
+        {
+            int idx = i;
+            CheckBox cb = new CheckBox { Text = FName[i], AutoSize = true, Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(0, Px(2), 0, 0), Cursor = Cursors.Hand };
+            cb.CheckedChanged += (s, e) => { if (loading) return; SetFix(FKey[idx], cb.Checked); SaveSettings(); };
+            tip.SetToolTip(cb, FDesc[i]);
+            Label d = new Label { Text = FDesc[i], ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), 0, 0, Px(4)), Font = new Font("Segoe UI", 8.5f) };
+            checks[FKey[i]] = cb;
+            gFix0.Controls.Add(cb); gFix0.Controls.Add(d);
+        }
+        side.Controls.Add(gFix0);
+
+        // fixes for Me vs Server
+        gFix1 = Group();
+        gFix1.Controls.Add(Heading("Fixes against rubber-banding"));
+        for (int i = 0; i < MKey.Length; i++)
+        {
+            int idx = i;
+            CheckBox cb = new CheckBox { Text = MName[i], AutoSize = true, Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(0, Px(2), 0, 0), Cursor = Cursors.Hand, Checked = true };
+            cb.CheckedChanged += (s, e) => { if (loading) return; SetMFix(MKey[idx], cb.Checked); };
+            Label d = new Label { Text = MDesc[i], ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), 0, 0, Px(4)), Font = new Font("Segoe UI", 8.5f) };
+            checks1[MKey[i]] = cb;
+            gFix1.Controls.Add(cb); gFix1.Controls.Add(d);
+            if (MKey[i] == "inred")
+            {
+                Panel row = new Panel { Width = W, Height = Px(36), Margin = new Padding(Px(18), 0, 0, Px(4)) };
+                Label nl = new Label { Text = "Copies per packet", AutoSize = false, Width = Px(125), Height = Px(30), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft };
+                TrackBar ct = new TrackBar { Minimum = 2, Maximum = 60, Value = Math.Max(2, Math.Min(60, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
+                Label cv = new Label { Text = "x" + ct.Value, AutoSize = false, Width = Px(50), Height = Px(30), Location = new Point(Px(318), Px(3)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+                ct.ValueChanged += (s2, e2) => { mvs.Copies = ct.Value; cv.Text = "x" + ct.Value; };
+                row.Controls.Add(nl); row.Controls.Add(ct); row.Controls.Add(cv);
+                gFix1.Controls.Add(row);
+            }
+        }
+        gFix1.Controls.Add(Note("Try it: set Packet loss to 10% and turn off \"Repeat recent inputs\" (or drop it to x2), or turn off Reconciliation to see the constant pull-back from latency alone.", W));
+        side.Controls.Add(gFix1);
+
+        gActs = Group();
+        FlowLayoutPanel acts = new FlowLayoutPanel { AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(0, Px(10), 0, 0) };
+        Button all = Btn("All fixes on");
+        all.Click += (s, e) =>
+        {
+            if (mode == 1) { foreach (string k in MKey) if (k != "auto") SetMFix(k, true); }
+            else sim.Sync = sim.Stale = sim.Pred = sim.Red = sim.Smooth = true;
+            SyncUI(); SaveSettings();
+        };
+        pauseBtn = Btn("Pause");
+        pauseBtn.Click += (s, e) => { paused = !paused; pauseBtn.Text = paused ? "Resume" : "Pause"; lastMs = sw.Elapsed.TotalMilliseconds; };
+        Button reset = Btn("Reset");
+        reset.Click += (s, e) => { if (mode == 1) mvs.Reset(); else sim.Reset(); acc = 0; };
+        acts.Controls.Add(all); acts.Controls.Add(pauseBtn); acts.Controls.Add(reset);
+        gActs.Controls.Add(acts);
+        side.Controls.Add(gActs);
+
+        // quick ping test (desync sim)
+        gTest0 = Group();
+        gTest0.Controls.Add(Heading("Test your real connection"));
+        gTest0.Controls.Add(Note("Ping a server (your game server's IP is best) and load the results into the sliders.", W));
+        FlowLayoutPanel pr = new FlowLayoutPanel { AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(0, Px(6), 0, 0), WrapContents = false };
+        hostBox = new TextBox { Text = LoadedHost ?? "1.1.1.1", Width = Px(230), Font = new Font("Segoe UI", 11f), Margin = new Padding(0, Px(2), Px(8), 0), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
+        pingBtn = Btn("Ping 20 times");
+        pingBtn.Click += (s, e) => StartPing();
+        hostBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; StartPing(); } };
+        pr.Controls.Add(hostBox); pr.Controls.Add(pingBtn);
+        gTest0.Controls.Add(pr);
+        status = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(0, Px(6), 0, Px(20)) };
+        gTest0.Controls.Add(status);
+        side.Controls.Add(gTest0);
+
+        // rubber-band check
+        gRB = Group();
+        gRB.Controls.Add(Heading("Rubber-band check"));
+        gRB.Controls.Add(Note("Ping your game server (or 1.1.1.1) while you actually play. Leave this window open in the background.", W));
+        gRB.Controls.Add(new Label { Text = "Server address", AutoSize = true, Margin = new Padding(0, Px(10), 0, Px(2)) });
+        rbHost = new TextBox { Text = LoadedHost ?? "1.1.1.1", Width = Px(300), Font = new Font("Segoe UI", 11f), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
+        gRB.Controls.Add(rbHost);
+        gRB.Controls.Add(new Label { Text = "How long", AutoSize = true, Margin = new Padding(0, Px(10), 0, Px(2)) });
+        rbDur = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(160), Font = new Font("Segoe UI", 10.5f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
+        rbDur.Items.AddRange(new object[] { "1 minute", "2 minutes", "5 minutes", "10 minutes" });
+        rbDur.SelectedIndex = 1;
+        gRB.Controls.Add(rbDur);
+        rbBtn = Btn("Start check");
+        rbBtn.Margin = new Padding(0, Px(12), 0, 0);
+        rbBtn.Click += (s, e) => ToggleRB();
+        gRB.Controls.Add(rbBtn);
+        Label tipL = Note("Tip: run it once on Wi-Fi and once on a cable to compare.", W);
+        tipL.Margin = new Padding(0, Px(4), 0, Px(20));
+        gRB.Controls.Add(tipL);
+        rbDur.SelectedIndexChanged += (s, e) => { if (!rb.Running) rbGraph.Invalidate(); };
+        side.Controls.Add(gRB);
+    }
+
+    void SetMFix(string k, bool v)
+    {
+        switch (k)
+        {
+            case "rec": mvs.Reconcile = v; break;
+            case "inred": mvs.InRed = v; break;
+            case "msmooth": mvs.Smooth = v; break;
+            default: mvs.Auto = v; break;
+        }
+    }
+    bool GetMFix(string k)
+    {
+        switch (k) { case "rec": return mvs.Reconcile; case "inred": return mvs.InRed; case "msmooth": return mvs.Smooth; default: return mvs.Auto; }
+    }
+
+    void SetMode(int m)
+    {
+        mode = m;
+        view0.Visible = m == 0; view1.Visible = m == 1; view2.Visible = m == 2;
+        gNet.Visible = m != 2; gActs.Visible = m != 2;
+        gFix0.Visible = m == 0; gTest0.Visible = m == 0;
+        gFix1.Visible = m == 1; gRB.Visible = m == 2;
+        for (int i = 0; i < 3; i++)
+        {
+            modeBtns[i].BackColor = i == m ? Ink : BG;
+            modeBtns[i].ForeColor = i == m ? BG : Ink;
+        }
+        lastMs = sw.Elapsed.TotalMilliseconds;
+        if (m == 1) arena.Focus();
+    }
+
+    static string Fmt(double v) { return v.ToString(v % 1 == 0 ? "0" : "0.0", CultureInfo.InvariantCulture); }
+
+    double GetVal(string k)
+    {
+        switch (k)
+        {
+            case "lat": return sim.Lat; case "jit": return sim.Jit; case "loss": return sim.Loss;
+            case "rate": return sim.Rate; case "off": return sim.Off; default: return sim.Drift;
+        }
+    }
+    void SetVal(string k, double v)
+    {
+        switch (k)
+        {
+            case "lat": sim.Lat = v; break; case "jit": sim.Jit = v; break; case "loss": sim.Loss = v; break;
+            case "rate": sim.Rate = Math.Max(1, v); break; case "off": sim.Off = v; break; default: sim.Drift = v; break;
+        }
+    }
+    bool GetFix(string k)
+    {
+        switch (k) { case "sync": return sim.Sync; case "stale": return sim.Stale; case "pred": return sim.Pred; case "red": return sim.Red; default: return sim.Smooth; }
+    }
+    void SetFix(string k, bool v)
+    {
+        switch (k) { case "sync": sim.Sync = v; break; case "stale": sim.Stale = v; break; case "pred": sim.Pred = v; break; case "red": sim.Red = v; break; default: sim.Smooth = v; break; }
+    }
+
+    void SyncUI()
+    {
+        loading = true;
+        for (int i = 0; i < SKey.Length; i++)
+        {
+            double v = Math.Max(SMin[i], Math.Min(SMax[i], GetVal(SKey[i])));
+            SetVal(SKey[i], v);
+            bars[SKey[i]].Value = (int)Math.Round(v * SScale[i]);
+            vals[SKey[i]].Text = Fmt(v) + " " + SUnit[i];
+        }
+        foreach (string k in FKey) checks[k].Checked = GetFix(k);
+        foreach (string k in MKey) checks1[k].Checked = GetMFix(k);
+        loading = false;
+    }
+
+    // ---------- settings ----------
+    string LoadedHost;
+    void LoadSettings()
+    {
+        try
+        {
+            string from = File.Exists(settingsPath) ? settingsPath : oldSettingsPath; // keep settings from the old name
+            if (!File.Exists(from)) return;
+            foreach (string line in File.ReadAllLines(from))
+            {
+                int eq = line.IndexOf('=');
+                if (eq < 0) continue;
+                string k = line.Substring(0, eq), v = line.Substring(eq + 1);
+                if (k == "host") { LoadedHost = v; continue; }
+                if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
+                double d;
+                if (Array.IndexOf(SKey, k) >= 0 && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) SetVal(k, d);
+            }
+        }
+        catch { }
+    }
+    void SaveSettings()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
+            List<string> lines = new List<string>();
+            foreach (string k in SKey) lines.Add(k + "=" + GetVal(k).ToString(CultureInfo.InvariantCulture));
+            foreach (string k in FKey) lines.Add(k + "=" + (GetFix(k) ? "1" : "0"));
+            if (hostBox != null) lines.Add("host=" + hostBox.Text.Trim());
+            File.WriteAllLines(settingsPath, lines.ToArray());
+        }
+        catch { }
+    }
+
+    // ---------- real ping ----------
+    void StartPing()
+    {
+        string host = hostBox.Text.Trim();
+        if (host.Length == 0) { status.Text = "Type a server address or IP first."; return; }
+        pingBtn.Enabled = false;
+        SaveSettings();
+        Thread th = new Thread(() =>
+        {
+            List<double> rtts = new List<double>();
+            int fails = 0;
+            using (Ping p = new Ping())
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    try
+                    {
+                        PingReply r = p.Send(host, 1000);
+                        if (r.Status == IPStatus.Success) rtts.Add(r.RoundtripTime); else fails++;
+                    }
+                    catch { fails++; }
+                    int done = i + 1;
+                    try { BeginInvoke((Action)(() => status.Text = "Pinging " + host + "...  " + done + "/20")); } catch { }
+                    Thread.Sleep(150);
+                }
+            }
+            try { BeginInvoke((Action)(() => FinishPing(host, rtts, fails))); } catch { }
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
+    void FinishPing(string host, List<double> rtts, int fails)
+    {
+        pingBtn.Enabled = true;
+        if (rtts.Count < 3)
+        {
+            status.Text = "Could not reach " + host + ". It may block ping, or the address is wrong. Try 1.1.1.1 or 8.8.8.8.";
+            return;
+        }
+        double jit = 0;
+        for (int i = 1; i < rtts.Count; i++) jit += Math.Abs(rtts[i] - rtts[i - 1]);
+        jit /= rtts.Count - 1;
+        List<double> sorted = new List<double>(rtts); sorted.Sort();
+        double min = sorted[0], med = sorted[sorted.Count / 2];
+        double loss = Math.Round(fails / 20.0 * 100 * 2) / 2;
+        sim.Lat = Math.Round(min / 2);
+        sim.Jit = Math.Max(1, Math.Round((med - min) / 2 + jit / 2));
+        sim.Loss = Math.Min(30, loss);
+        SyncUI(); SaveSettings();
+        string verdict;
+        if (loss > 1) verdict = "Packet loss is high. Try a cable, then contact your internet provider.";
+        else if (jit > 30) verdict = "Jitter is high. A cable instead of Wi-Fi usually fixes this.";
+        else if (med > 100) verdict = "Latency is high. Pick a closer server region if the game allows it.";
+        else verdict = "This connection looks healthy.";
+        status.Text = host + ": " + Math.Round(med) + " ms round trip (best " + Math.Round(min) + " ms), jitter about " + Math.Round(jit) +
+                      " ms, " + Fmt(loss) + "% lost. Loaded into the sliders.\r\n" + verdict;
+    }
+
+    // ---------- loop ----------
+    void Tick(object s, EventArgs e)
+    {
+        double now = sw.Elapsed.TotalMilliseconds;
+        double dt = Math.Min(now - lastMs, 50);
+        lastMs = now;
+        if (mode == 0)
+        {
+            if (!paused)
+            {
+                acc += dt;
+                while (acc >= 2) { sim.Step(2); acc -= 2; }
+                sim.Frame(dt);
+            }
+            track.Invalidate(); chart.Invalidate();
+            if (++statTick % 25 == 0) UpdateStats();
+        }
+        else if (mode == 1)
+        {
+            PollKeys();
+            if (!paused)
+            {
+                acc += dt;
+                while (acc >= 2) { mvs.Step(2); acc -= 2; }
+                mvs.Frame(dt);
+            }
+            arena.Invalidate();
+            if (++statTick % 25 == 0) UpdateMvsStats();
+        }
+        else
+        {
+            if (++statTick % 16 == 0) { rbGraph.Invalidate(); UpdateRBStats(); }
+        }
+    }
+
+    // ---------- keyboard for Me vs Server ----------
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    bool prevDash;
+    static bool Down(int vk) { try { return (GetAsyncKeyState(vk) & 0x8000) != 0; } catch { return false; } }
+
+    void PollKeys()
+    {
+        if (Form.ActiveForm != this || hostBox.Focused || rbHost.Focused) { mvs.Manual = false; return; }
+        double dx = 0, dy = 0;
+        if (Down(0x41) || Down(0x25)) dx -= 1;
+        if (Down(0x44) || Down(0x27)) dx += 1;
+        if (Down(0x57) || Down(0x26)) dy -= 1;
+        if (Down(0x53) || Down(0x28)) dy += 1;
+        bool dash = Down(0x20) || Down(0x10);
+        if (dash && !prevDash) mvs.KDash = true;
+        prevDash = dash;
+        mvs.KDx = dx; mvs.KDy = dy;
+        mvs.Manual = dx != 0 || dy != 0 || dash;
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (mode == 1 && !hostBox.Focused && !rbHost.Focused)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            if (k == Keys.Left || k == Keys.Right || k == Keys.Up || k == Keys.Down || k == Keys.Space) return true; // don't move sliders or click buttons
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    void UpdateMvsStats()
+    {
+        double big = 0; foreach (double[] p in mvs.Pulls) big = Math.Max(big, p[1]);
+        double mins = Math.Max(0.1, Math.Min(60000, mvs.T) / 60000);
+        mvPulls.Text = Math.Round(mvs.Pulls.Count / mins).ToString();
+        mvBig.Text = Math.Round(big / MvS.Speed) + " ms";
+        double g = 0; foreach (double[] x in mvs.Gaps) g += x[1];
+        g = mvs.Gaps.Count > 0 ? g / mvs.Gaps.Count : 0;
+        mvGap.Text = Math.Round(g / MvS.Speed) + " ms";
+        mvDrop.Text = "inputs the server never got: " + mvs.Dropped;
+        double rate = mvs.Pulls.Count / mins;
+        if (!mvs.Reconcile) mvHead.Text = "No reconciliation: every server update drags you back to where you were one round trip ago.";
+        else if (rate > 20) mvHead.Text = "Heavy rubber-banding: lost or late inputs mean the server never saw some of your moves.";
+        else if (rate > 4) mvHead.Text = "Some rubber-banding: occasional lost inputs pull you back.";
+        else mvHead.Text = "Smooth: the server agrees with where you think you are.";
+    }
+
+    void PaintArena(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float w = arena.ClientSize.Width, h = arena.ClientSize.Height;
+        float sc = (float)Math.Min((w - 8) / MvS.AW, (h - 8) / MvS.AH);
+        if (sc <= 0) return;
+        float ox = (w - (float)MvS.AW * sc) / 2, oy = (h - (float)MvS.AH * sc) / 2;
+        Func<double, double, PointF> P = (x, y) => new PointF(ox + (float)x * sc, oy + (float)y * sc);
+
+        using (SolidBrush fl = new SolidBrush(Color.FromArgb(22, 22, 22))) g.FillRectangle(fl, ox, oy, (float)MvS.AW * sc, (float)MvS.AH * sc);
+        using (Pen grid = new Pen(Color.FromArgb(34, 34, 34)))
+        {
+            for (int x = 0; x <= 800; x += 50) g.DrawLine(grid, P(x, 0), P(x, MvS.AH));
+            for (int y = 0; y <= 500; y += 50) g.DrawLine(grid, P(0, y), P(MvS.AW, y));
+        }
+        using (Pen border = new Pen(LineC, 2)) g.DrawRectangle(border, ox, oy, (float)MvS.AW * sc, (float)MvS.AH * sc);
+
+        PointF me = P(mvs.Cx + mvs.VisX, mvs.Cy + mvs.VisY), srv = P(mvs.Sx, mvs.Sy);
+        float r = 26 * sc;
+
+        // pull-back flash
+        double since = mvs.T - mvs.FlashT;
+        if (since < 400)
+        {
+            int a = (int)(220 * (1 - since / 400));
+            using (Pen fp = new Pen(Color.FromArgb(a, 255, 200, 60), 4 * S) { DashStyle = DashStyle.Dash, EndCap = LineCap.ArrowAnchor })
+                g.DrawLine(fp, P(mvs.FX0, mvs.FY0), P(mvs.FX1, mvs.FY1));
+            using (Font f = new Font("Segoe UI", 11f, FontStyle.Bold)) using (SolidBrush b = new SolidBrush(Color.FromArgb(a, 255, 200, 60)))
+                g.DrawString("PULLED BACK", f, b, P(mvs.FX0, mvs.FY0).X + r, P(mvs.FX0, mvs.FY0).Y - r * 1.6f);
+        }
+
+        // gap line with end ticks, like a measurement
+        float dx = srv.X - me.X, dy = srv.Y - me.Y, d = (float)Math.Sqrt(dx * dx + dy * dy);
+        if (d > 2 * r + 6)
+        {
+            float ux = dx / d, uy = dy / d;
+            PointF a0 = new PointF(me.X + ux * (r + 4), me.Y + uy * (r + 4)), a1 = new PointF(srv.X - ux * (r + 4), srv.Y - uy * (r + 4));
+            using (Pen lp = new Pen(RedC, 2 * S))
+            {
+                g.DrawLine(lp, a0, a1);
+                float tx = -uy * 7 * S, ty = ux * 7 * S;
+                g.DrawLine(lp, a0.X - tx, a0.Y - ty, a0.X + tx, a0.Y + ty);
+                g.DrawLine(lp, a1.X - tx, a1.Y - ty, a1.X + tx, a1.Y + ty);
+            }
+            double gapMs = Math.Sqrt(Math.Pow(mvs.Cx + mvs.VisX - mvs.Sx, 2) + Math.Pow(mvs.Cy + mvs.VisY - mvs.Sy, 2)) / MvS.Speed;
+            using (Font f = new Font("Segoe UI", 9.5f, FontStyle.Bold)) using (SolidBrush b = new SolidBrush(RedC))
+                g.DrawString(Math.Round(gapMs) + " ms", f, b, (a0.X + a1.X) / 2 + 6, (a0.Y + a1.Y) / 2 - 18 * S);
+        }
+
+        StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using (SolidBrush pink = new SolidBrush(Color.FromArgb(255, 143, 128)))
+        using (SolidBrush red = new SolidBrush(Color.FromArgb(200, 24, 10)))
+        using (SolidBrush white = new SolidBrush(Color.White))
+        using (Font f1 = new Font("Segoe UI", Math.Max(9f, r * 0.5f), FontStyle.Bold, GraphicsUnit.Pixel))
+        {
+            g.FillEllipse(pink, srv.X - r, srv.Y - r, 2 * r, 2 * r);
+            g.DrawString("Server", f1, white, srv.X, srv.Y, sf);
+            g.FillEllipse(red, me.X - r, me.Y - r, 2 * r, 2 * r);
+            g.DrawString("Me", f1, white, me.X, me.Y, sf);
+        }
+        using (Font f = new Font("Segoe UI", 9f)) using (SolidBrush b = new SolidBrush(Grey))
+            g.DrawString(mvs.Manual ? "You're in control" : (mvs.Auto ? "Auto-dodge bot playing - press WASD / arrows + Space to take over" : "Press WASD / arrows to move, Space to dodge"), f, b, ox + 8, oy + 6);
+    }
+
+    // ---------- rubber-band check ----------
+    void ToggleRB()
+    {
+        if (rb.Running) { rb.Running = false; rbBtn.Text = "Start check"; return; }
+        string host = rbHost.Text.Trim();
+        if (host.Length == 0) { rbVerdict.Text = "Type a server address first."; return; }
+        int[] secs = { 60, 120, 300, 600 };
+        rbBtn.Text = "Stop";
+        rbHead.Text = "Checking " + host + "... go play, this keeps running in the background.";
+        rbVerdict.Text = "";
+        rb.Start(host, secs[rbDur.SelectedIndex], () =>
+        {
+            try { BeginInvoke((Action)(() => { rbBtn.Text = "Start check"; UpdateRBStats(); rbGraph.Invalidate(); })); } catch { }
+        });
+    }
+
+    void UpdateRBStats()
+    {
+        List<double> all;
+        lock (rb.Lk) all = new List<double>(rb.Rtt);
+        if (all.Count == 0) return;
+        List<double> ok = new List<double>();
+        int lost = 0, bursts = 0, run = 0, spikes = 0;
+        double jit = 0; int jn = 0; double prev = -1;
+        foreach (double v in all)
+        {
+            if (v < 0) { lost++; run++; if (run == 2) bursts++; prev = -1; continue; }
+            run = 0; ok.Add(v);
+            if (prev >= 0) { jit += Math.Abs(v - prev); jn++; }
+            prev = v;
+        }
+        if (jn > 0) jit /= jn;
+        double lossPct = 100.0 * lost / all.Count;
+        double secsDone = all.Count / 4.0;
+        string prog = rb.Running ? Math.Round(secsDone) + " of " + rb.Total / 4 + " s" : "Finished: " + Math.Round(secsDone) + " s";
+        if (ok.Count == 0)
+        {
+            rbStats.Text = prog + "   |   every ping failed";
+            rbVerdict.Text = "Nothing came back. The server may block ping (many game servers do) - try 1.1.1.1 instead.";
+            return;
+        }
+        List<double> so = new List<double>(ok); so.Sort();
+        double med = so[so.Count / 2], p95 = so[(int)(so.Count * 0.95)], max = so[so.Count - 1];
+        foreach (double v in ok) if (v > med + 80 && v > med * 1.5) spikes++;
+        double perMin = Math.Max(secsDone / 60, 0.25);
+        rbStats.Text = prog + "   |   ping " + Math.Round(med) + " ms (worst 5%: " + Math.Round(p95) + ", max " + Math.Round(max) + ")   |   jitter " + Math.Round(jit) +
+                       " ms   |   loss " + lossPct.ToString("0.0", CultureInfo.InvariantCulture) + "%   |   loss bursts " + bursts + "   |   lag spikes " + spikes;
+
+        List<string> why = new List<string>();
+        if (bursts / perMin >= 1 || lossPct >= 2) why.Add("Packet loss in bursts - this is the #1 cause of rubber-banding. On Wi-Fi: use a cable. On a cable: restart the modem, then call your internet provider with these numbers.");
+        if (spikes / perMin >= 3 || p95 > med + 100) why.Add("Lag spikes - usually bufferbloat (something uploading) or Wi-Fi interference. Pause cloud backups/uploads and turn on SQM / Smart Queue in your router.");
+        if (jit > 30) why.Add("High jitter - your inputs arrive unevenly, so the server drops some. A cable fixes most jitter.");
+        if (med > 120) why.Add("High base ping - pick a closer server region and turn off any VPN.");
+        if (why.Count == 0)
+            why.Add(secsDone < 30 ? "Looking clean so far - let it run while you play." :
+                    "Your connection looks steady. If you still rubber-band, it's likely the game's servers or your PC (frame drops). Check if others report it, and cap your FPS.");
+        rbVerdict.Text = string.Join("\r\n", why.ToArray());
+        rbVerdict.ForeColor = why[0].StartsWith("Packet") || why[0].StartsWith("Lag") || why[0].StartsWith("High") ? RedC : Ink;
+    }
+
+    void PaintRB(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float w = rbGraph.ClientSize.Width, h = rbGraph.ClientSize.Height;
+        float L = 48 * S, B = 24 * S, T = 12 * S, iw = w - L - 10 * S, ih = h - B - T;
+        if (iw < 50 || ih < 40) return;
+        List<double> all;
+        lock (rb.Lk) all = new List<double>(rb.Rtt);
+        int[] dsecs = { 60, 120, 300, 600 };
+        int total = rb.Total > 0 ? rb.Total : dsecs[Math.Max(0, rbDur.SelectedIndex)] * 4;
+        List<double> ok = new List<double>(); foreach (double v in all) if (v >= 0) ok.Add(v);
+        ok.Sort();
+        double ym = ok.Count > 0 ? Math.Max(100, ok[(int)(ok.Count * 0.99)] * 1.2) : 100;
+        ym = Math.Min(1000, Math.Ceiling(ym / 50) * 50);
+
+        using (Font f = new Font("Segoe UI", 8.5f))
+        using (SolidBrush grey = new SolidBrush(Grey))
+        using (Pen grid = new Pen(LineC))
+        {
+            StringFormat right = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+            for (int i = 0; i <= 4; i++)
+            {
+                float y = T + ih - ih * i / 4f;
+                g.DrawLine(grid, L, y, L + iw, y);
+                g.DrawString(Math.Round(ym * i / 4) + "", f, grey, L - 6 * S, y, right);
+            }
+            g.DrawString("ms", f, grey, 4, T);
+            int secs = total / 4;
+            StringFormat c = new StringFormat { Alignment = StringAlignment.Center };
+            int stepS = secs <= 60 ? 10 : secs <= 120 ? 20 : secs <= 300 ? 60 : 120;
+            for (int sx = 0; sx <= secs; sx += stepS) g.DrawString(sx + "s", f, grey, L + iw * sx / secs, T + ih + 4 * S, c);
+        }
+        if (all.Count == 0)
+        {
+            using (Font f = new Font("Segoe UI", 12f)) using (SolidBrush b = new SolidBrush(Grey))
+                g.DrawString("Press Start check on the right.", f, b, L + 20 * S, T + ih / 2 - 10 * S);
+            return;
+        }
+        float bw = Math.Max(1f, iw / total - 0.5f);
+        double med = ok.Count > 0 ? ok[ok.Count / 2] : 0;
+        using (SolidBrush okB = new SolidBrush(Color.FromArgb(200, 200, 200)))
+        using (SolidBrush spike = new SolidBrush(Color.FromArgb(255, 200, 60)))
+        using (SolidBrush lostB = new SolidBrush(RedC))
+        {
+            for (int i = 0; i < all.Count; i++)
+            {
+                float x = L + iw * i / total;
+                double v = all[i];
+                if (v < 0) { g.FillRectangle(lostB, x, T, bw, ih); continue; }
+                float bh = (float)(Math.Min(v, ym) / ym) * ih;
+                g.FillRectangle(v > med + 80 && v > med * 1.5 ? spike : okB, x, T + ih - bh, bw, Math.Max(1, bh));
+            }
+        }
+        using (Font f = new Font("Segoe UI", 9f, FontStyle.Bold))
+        {
+            float ly = T + 2;
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(200, 200, 200))) g.DrawString("normal", f, b, L + iw - 210 * S, ly);
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(255, 200, 60))) g.DrawString("lag spike", f, b, L + iw - 150 * S, ly);
+            using (SolidBrush b = new SolidBrush(RedC)) g.DrawString("lost", f, b, L + iw - 70 * S, ly);
+        }
+    }
+
+    void UpdateStats()
+    {
+        List<double> n = new List<double>(), f = new List<double>();
+        foreach (Sample s in sim.Samples) if (s.T > sim.T - 10000) { n.Add(s.N); f.Add(s.F); }
+        if (n.Count < 10) return;
+        n.Sort(); f.Sort();
+        double na = Avg(n), fa = Avg(f), g = Math.Max(0, 1 - fa / na);
+        nAvg.Text = Math.Round(na) + " ms"; nP95.Text = "worst 5%: " + Math.Round(n[(int)(n.Count * 0.95)]) + " ms";
+        fAvg.Text = Math.Round(fa) + " ms"; fP95.Text = "worst 5%: " + Math.Round(f[(int)(f.Count * 0.95)]) + " ms";
+        gain.Text = Math.Round(g * 100) + "%";
+        jumps.Text = "fixed: " + (sim.Jumps.Count / 10.0).ToString("0.0", CultureInfo.InvariantCulture) + " corrections/s" + (sim.Smooth ? ", smoothed" : ", visible jumps");
+        bool any = sim.Sync || sim.Stale || sim.Pred || sim.Red || sim.Smooth;
+        headline.Text = any ? "Fixes cut desync from " + Math.Round(na) + " ms to " + Math.Round(fa) + " ms"
+                            : "No fixes on: both clients lag by the full network trip";
+    }
+    static double Avg(List<double> a) { double t = 0; foreach (double v in a) t += v; return t / a.Count; }
+
+    // ---------- drawing ----------
+    void PaintTrack(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        float w = track.ClientSize.Width, h = track.ClientSize.Height;
+        float cx = w / 2, cy = h / 2, R = Math.Min(w, h) / 2 - 30 * S;
+        if (R < 30) return;
+
+        using (Pen p = new Pen(LineC, 22 * S)) g.DrawEllipse(p, cx - R, cy - R, 2 * R, 2 * R);
+        using (Pen p = new Pen(Grey, 1) { DashStyle = DashStyle.Dash }) g.DrawEllipse(p, cx - R, cy - R, 2 * R, 2 * R);
+
+        if (sim.NvOk)
+        {
+            double a = Math.Min(sim.NvTh, sim.Th), b = Math.Max(sim.NvTh, sim.Th);
+            float start = (float)((a - Math.PI / 2) * 180 / Math.PI), sweep = (float)Math.Min(359.9, (b - a) * 180 / Math.PI);
+            if (sweep > 0.2f)
+                using (Pen p = new Pen(Color.FromArgb(140, RedC), 5 * S)) g.DrawArc(p, cx - R, cy - R, 2 * R, 2 * R, start, sweep);
+        }
+
+        Func<double, PointF> pos = ang => new PointF(cx + R * (float)Math.Cos(ang - Math.PI / 2), cy + R * (float)Math.Sin(ang - Math.PI / 2));
+        PointF t0 = pos(sim.Th);
+        float rt = 17 * S;
+        using (Pen p = new Pen(Grey, 4 * S)) g.DrawEllipse(p, t0.X - rt, t0.Y - rt, 2 * rt, 2 * rt);
+        if (sim.NvOk)
+        {
+            PointF q = pos(sim.NvTh); float r = 9 * S;
+            using (SolidBrush b = new SolidBrush(RedC)) g.FillEllipse(b, q.X - r, q.Y - r, 2 * r, 2 * r);
+        }
+        if (sim.Latest != null)
+        {
+            PointF q = pos(sim.Disp); float r = 7 * S;
+            using (SolidBrush b = new SolidBrush(Ink)) g.FillEllipse(b, q.X - r, q.Y - r, 2 * r, 2 * r);
+        }
+
+        Sample last = sim.Samples.Count > 0 ? sim.Samples[sim.Samples.Count - 1] : null;
+        StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using (Font big = new Font("Segoe UI", Math.Max(22f, R * 0.24f), FontStyle.Bold, GraphicsUnit.Pixel))
+        using (Font sm = new Font("Segoe UI", Math.Max(12f, R * 0.065f), FontStyle.Regular, GraphicsUnit.Pixel))
+        using (SolidBrush ink = new SolidBrush(Ink))
+        using (SolidBrush grey = new SolidBrush(Grey))
+        using (SolidBrush red = new SolidBrush(RedC))
+        {
+            g.DrawString(last != null ? Math.Round(last.F) + " ms" : "-", big, ink, cx, cy - R * 0.08f, sf);
+            g.DrawString("fixed client desync now", sm, grey, cx, cy + R * 0.13f, sf);
+            if (last != null) g.DrawString("naive: " + Math.Round(last.N) + " ms", sm, red, cx, cy + R * 0.26f, sf);
+        }
+    }
+
+    void PaintChart(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float w = chart.ClientSize.Width, h = chart.ClientSize.Height;
+        float L = 44 * S, B = 22 * S, T = 10 * S, iw = w - L - 8 * S, ih = h - B - T;
+        if (iw < 50 || ih < 30) return;
+
+        List<double> v = new List<double>();
+        foreach (Sample s in sim.Samples) v.Add(s.N);
+        v.Sort();
+        double ym = 50;
+        if (v.Count > 0) ym = Math.Max(50, v[(int)(v.Count * 0.98)]);
+        ym = Math.Ceiling(ym / 50) * 50;
+
+        using (Font f = new Font("Segoe UI", 8.5f))
+        using (SolidBrush grey = new SolidBrush(Grey))
+        using (Pen grid = new Pen(LineC))
+        {
+            StringFormat right = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+            StringFormat center = new StringFormat { Alignment = StringAlignment.Center };
+            for (int i = 0; i <= 4; i++)
+            {
+                float y = T + ih - ih * i / 4f;
+                g.DrawLine(grid, L, y, L + iw, y);
+                g.DrawString(Math.Round(ym * i / 4).ToString(), f, grey, L - 6 * S, y, right);
+            }
+            StringFormat farTop = new StringFormat { Alignment = StringAlignment.Far };
+            for (int s = 0; s <= 15; s += 5)
+                g.DrawString(s == 0 ? "now" : "-" + s + "s", f, grey, L + iw - iw * s / 15f, T + ih + 4 * S, s == 0 ? farTop : center);
+        }
+
+        if (sim.Samples.Count < 2) return;
+        PointF[] pn = new PointF[sim.Samples.Count], pf = new PointF[sim.Samples.Count];
+        for (int i = 0; i < sim.Samples.Count; i++)
+        {
+            Sample s = sim.Samples[i];
+            float x = L + iw - (float)((sim.T - s.T) / 15000) * iw;
+            pn[i] = new PointF(x, T + ih - (float)(Math.Min(s.N, ym) / ym) * ih);
+            pf[i] = new PointF(x, T + ih - (float)(Math.Min(s.F, ym) / ym) * ih);
+        }
+        using (Pen p = new Pen(RedC, 1.5f * S)) g.DrawLines(p, pn);
+        using (Pen p = new Pen(Ink, 2f * S)) g.DrawLines(p, pf);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e) { SaveSettings(); base.OnFormClosing(e); }
+}
+
+static class Program
+{
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    public static int StartMode;
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        foreach (string a in args) if (a.StartsWith("--mode=")) int.TryParse(a.Substring(7), out StartMode);
+        try { if (Environment.OSVersion.Version.Major >= 6) SetProcessDPIAware(); } catch { }
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new MainForm());
+    }
+}

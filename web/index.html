@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Desync Killer</title>
+<meta name="claude:search" content="An interactive network desync simulator. A host moves a marker around a track and sends updates over a simulated network with latency, jitter, packet loss and clock drift; a naive client and a fixed client show how far each falls out of sync. Toggle clock sync, stale-packet dropping, prediction, redundancy and smoothing to watch desync shrink, and measure your own connection to load realistic values. Like a netcode or lag-compensation playground.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0e0e0e);--ink:light-dark(#0b0b0b,#f2f2f2);--red:#e4002b;--grey:light-dark(#8a8a8a,#7a7a7a);--line:light-dark(#e4e4e4,#262626);--soft:light-dark(#f4f4f4,#181818)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Archivo,system-ui,sans-serif;overflow-x:clip}
+h1,h2,.num{font-stretch:112%;font-weight:800;line-height:1.05;margin:0}
+.wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+button,input{font:inherit;color:inherit}
+button{min-height:44px;padding:0 16px;border:2px solid var(--ink);background:var(--bg);font-weight:600;cursor:pointer}
+button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid var(--red);outline-offset:2px}
+pre{overflow-x:auto}code{overflow-wrap:anywhere}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+
+<style>
+header{border-top:10px solid var(--ink);padding:22px 0 14px}
+header h1{font-size:clamp(32px,5vw,52px)}
+header p{margin:8px 0 0;max-width:68ch;color:var(--grey)}
+</style>
+<header><div class="wrap">
+<h1>Desync Killer</h1>
+<p>A host moves a marker around the track and streams its position over a simulated network. Watch how far a <b style="color:var(--red)">naive client</b> drifts from the <b>true position</b>, and how much the <b>fixed client</b> wins back.</p>
+</div></header>
+
+<style>
+.stage{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:28px;padding:10px 0 26px}
+@media(max-width:860px){.stage{grid-template-columns:minmax(0,1fr)}}
+.trackbox{position:relative;aspect-ratio:1/1;max-height:560px;width:100%}
+#track{width:100%;height:100%;display:block}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;margin-top:6px}
+.key i{display:inline-block;width:14px;height:14px;border-radius:50%;vertical-align:-2px;margin-right:6px}
+.panel h2{font-size:22px;margin:0 0 10px}
+.presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.presets button{border-width:1px;padding:0 12px}
+.presets button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.sl{display:grid;grid-template-columns:8.5em minmax(0,1fr) 4.6em;align-items:center;gap:10px;min-height:40px}
+.sl span{font-size:14px}.sl output{text-align:end;font-variant-numeric:tabular-nums;font-weight:600}
+input[type=range]{width:100%;accent-color:var(--red);height:32px}
+.fixes{display:grid;gap:6px;margin-top:16px}
+.fix{display:flex;gap:12px;align-items:center;min-height:44px;padding:4px 10px;border:1px solid var(--line);cursor:pointer}
+.fix input{width:20px;height:20px;accent-color:var(--ink);flex:none}
+.fix b{font-weight:700}.fix small{display:block;color:var(--grey);font-size:13px;line-height:1.3}
+.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+#meas{margin-top:10px;font-size:14px;min-height:1.5em}
+</style>
+<main class="wrap">
+<section class="stage">
+  <div>
+    <div class="trackbox"><canvas id="track" aria-label="Track showing true, naive and fixed positions"></canvas></div>
+    <div class="key"><span><i style="border:3px solid var(--grey)"></i>True position (host)</span><span><i style="background:var(--red)"></i>Naive client</span><span><i style="background:var(--ink)"></i>Fixed client</span></div>
+  </div>
+  <div class="panel">
+    <h2>Network</h2>
+    <div class="presets" id="presets"></div>
+    <div id="sliders"></div>
+    <h2 style="margin-top:20px">Fixes on the fixed client</h2>
+    <div class="fixes" id="fixes"></div>
+    <div class="acts">
+      <button id="measure">Measure my connection</button>
+      <button id="all">All fixes on</button>
+      <button id="pause">Pause</button>
+      <button id="reset">Reset</button>
+    </div>
+    <div id="meas" role="status"></div>
+  </div>
+</section>
+
+<style>
+.res{border-top:4px solid var(--ink);padding:18px 0 8px}
+.res h2{font-size:clamp(24px,3.4vw,36px)}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin:18px 0}
+@media(max-width:600px){.figs{grid-template-columns:minmax(0,1fr)}}
+.fig{border-top:1px solid var(--line);padding-top:8px}
+.fig .num{font-size:clamp(36px,6vw,64px);font-variant-numeric:tabular-nums}
+.fig .lab{font-size:14px;color:var(--grey)}
+#chart{width:100%;height:220px;display:block}
+.note{font-size:13px;color:var(--grey)}
+</style>
+<section class="res">
+  <h2 id="headline">Measuring desync…</h2>
+  <div class="figs">
+    <div class="fig"><div class="lab">Naive client, avg desync</div><div class="num" id="nAvg" style="color:var(--red)"></div><div class="lab" id="nP95"></div></div>
+    <div class="fig"><div class="lab">Fixed client, avg desync</div><div class="num" id="fAvg"></div><div class="lab" id="fP95"></div></div>
+    <div class="fig"><div class="lab">Desync removed</div><div class="num" id="gain"></div><div class="lab" id="jumps"></div></div>
+  </div>
+  <canvas id="chart" aria-label="Desync over the last 15 seconds"></canvas>
+  <p class="note">Desync is the gap between what a client shows and where the marker really is, given as milliseconds of motion. The chart covers the last 15 seconds: red is naive, black is fixed. All traffic here is simulated.</p>
+</section>
+
+<style>
+.how{border-top:4px solid var(--ink);padding:18px 0 40px}
+.how h2{font-size:clamp(24px,3.4vw,36px);margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:22px}
+.grid h3{margin:0 0 4px;font-size:18px;border-top:2px solid var(--red);padding-top:8px}
+.grid p{margin:0;font-size:15px}
+.code{margin-top:28px}
+.code div{display:flex;justify-content:space-between;align-items:center;gap:10px}
+pre{background:var(--soft);padding:16px;font-size:14px;line-height:1.45;margin:8px 0 0}
+</style>
+<section class="how">
+  <h2>Five fixes that shrink desync</h2>
+  <div class="grid" id="explain"></div>
+  <div class="code">
+    <div><h3 style="margin:0">Client loop in your own code</h3><button id="copy">Copy</button></div>
+<pre id="snippet"><code>// host: send {seq, t: hostTime, pos, vel, acc} every tick, plus the last 2 snapshots
+// client:
+onPacket(p) {
+  for (const s of p.snaps) if (s.seq > latest.seq) latest = s;  // drop stale and reordered packets
+}
+everyFrame(dt) {
+  const hostNow = localClock() + clockOffset;        // offset from NTP-style pings (pick min RTT)
+  const age = Math.min(hostNow - latest.t, 500);     // how old the newest snapshot really is
+  const target = latest.pos + latest.vel*age + 0.5*latest.acc*age*age;  // dead reckoning
+  if (target jumped since last frame) correction -= jump;  // hide the snap...
+  correction *= Math.exp(-dt / 100);                 // ...and bleed it off over ~100 ms
+  draw(target + correction);
+}</code></pre>
+  </div>
+</section>
+</main>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const SL=[
+ {k:'lat',n:'Latency',u:'ms',min:0,max:1500,st:1},
+ {k:'jit',n:'Jitter',u:'ms',min:0,max:500,st:1},
+ {k:'loss',n:'Packet loss',u:'%',min:0,max:30,st:0.5},
+ {k:'rate',n:'Send rate',u:'Hz',min:5,max:60,st:1},
+ {k:'off',n:'Clock offset',u:'ms',min:-2000,max:2000,st:5},
+ {k:'drift',n:'Clock drift',u:'ms/s',min:0,max:50,st:0.5}];
+const FX=[
+ {k:'sync',n:'Clock sync',d:'NTP-style pings estimate the host clock, so the age of each update is known'},
+ {k:'stale',n:'Drop stale packets',d:'Sequence numbers ignore late, out-of-order updates'},
+ {k:'pred',n:'Prediction',d:'Dead reckoning projects the last update forward to now'},
+ {k:'red',n:'Redundancy',d:'Each packet repeats the last 2 snapshots, so one loss costs nothing'},
+ {k:'smooth',n:'Smooth corrections',d:'Blends corrections over ~100 ms so the marker never jumps'}];
+const EX=[
+ ['Clock sync','Timestamps are useless if the clocks disagree. Ping the host a few times, keep the sample with the lowest round trip, and take its offset. Re-run it often so drift never piles up. Cost: a tiny ping every half second.'],
+ ['Drop stale packets','Jitter delivers packets out of order. Without sequence numbers the client jumps backwards whenever an old packet arrives late. Cost: one integer per packet.'],
+ ['Prediction','Every update is already stale by one network trip. Push it forward by its real age using velocity and acceleration, and most of the latency disappears. Cost: small overshoots when motion changes suddenly.'],
+ ['Redundancy','Repeat the last two snapshots in every packet. A single lost packet then changes nothing, so you never need to wait for a resend. Cost: slightly bigger packets.'],
+ ['Smooth corrections','When a fresh update disagrees with the prediction, do not snap. Hide the jump and blend it away over about 100 ms. Cost: a few ms of extra error while the blend runs.']];
+const PR={'LAN':{lat:2,jit:1,loss:0},'Home Wi-Fi':{lat:25,jit:10,loss:1},'4G mobile':{lat:70,jit:30,loss:2},'Bad Wi-Fi':{lat:120,jit:70,loss:8},'Satellite':{lat:300,jit:40,loss:3}};
+let P={lat:70,jit:30,loss:2,rate:20,off:150,drift:4}, M={sync:true,stale:true,pred:true,red:true,smooth:true};
+try{const s=JSON.parse(localStorage.getItem('desync-v1')||'null');if(s){Object.assign(P,s.P);Object.assign(M,s.M)}}catch(e){}
+const save=()=>{try{localStorage.setItem('desync-v1',JSON.stringify({P,M}))}catch(e){}};
+
+$('presets').innerHTML=Object.keys(PR).map(n=>`<button data-p="${n}" aria-pressed="false">${n}</button>`).join('');
+$('sliders').innerHTML=SL.map(s=>`<label class="sl"><span>${s.n}</span><input type="range" id="s-${s.k}" min="${s.min}" max="${s.max}" step="${s.st}"><output id="o-${s.k}"></output></label>`).join('');
+$('fixes').innerHTML=FX.map(f=>`<label class="fix"><input type="checkbox" id="f-${f.k}"><span><b>${f.n}</b><small>${f.d}</small></span></label>`).join('');
+$('explain').innerHTML=EX.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
+
+function syncUI(){
+ for(const s of SL){$('s-'+s.k).value=P[s.k];$('o-'+s.k).textContent=P[s.k]+' '+s.u}
+ for(const f of FX)$('f-'+f.k).checked=M[f.k];
+ for(const b of $('presets').children){const p=PR[b.dataset.p];b.setAttribute('aria-pressed',String(p.lat==P.lat&&p.jit==P.jit&&p.loss==P.loss))}
+}
+for(const s of SL)$('s-'+s.k).addEventListener('input',e=>{P[s.k]=+e.target.value;syncUI();save()});
+for(const f of FX)$('f-'+f.k).addEventListener('change',e=>{M[f.k]=e.target.checked;save()});
+$('presets').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;Object.assign(P,PR[b.dataset.p]);syncUI();save()});
+$('all').addEventListener('click',()=>{for(const f of FX)M[f.k]=true;syncUI();save()});
+
+/* ---------- simulation ---------- */
+const W=2*Math.PI/6000; // mean angular speed, rad per ms
+const omega=t=>W*(1+0.6*Math.sin(t*0.0013)+0.35*Math.sin(t*0.0037+1));
+let t,th,ev,seq,hist,nextSend,nextPing,nv,fx,samples,hist2,paused=false;
+function reset(){
+ t=0;th=0;ev=[];seq=0;hist=[];nextSend=0;nextPing=0;
+ nv={th:0,ok:false};
+ fx={latest:null,prev:null,off:0,pings:[],corr:0,lastTarget:null,disp:0,jumps:[]};
+ samples=[];
+}
+reset();
+const clientClock=x=>x+P.off+P.drift*x/1000;
+const delay=()=>{let g=Math.random()+Math.random()+Math.random();g=(g-1.5)/0.5;return Math.max(0.5,P.lat+Math.abs(g)*P.jit)};
+const lost=()=>Math.random()*100<P.loss;
+const at=(when,fn)=>{let i=ev.length;while(i>0&&ev[i-1].when>when)i--;ev.splice(i,0,{when,fn})};
+
+function onFixed(snaps){
+ for(const s of (M.red?snaps:snaps.slice(0,1)).slice().reverse()){
+  if(M.stale&&fx.latest&&s.seq<=fx.latest.seq)continue;
+  fx.prev=fx.latest;fx.latest=s;
+ }
+}
+function hostSend(){
+ const s={seq:++seq,t,th,w:omega(t),a:(omega(t+1)-omega(t-1))/2};
+ hist.unshift(s);hist.length=Math.min(hist.length,3);
+ const snaps=hist.slice();
+ if(lost())return;
+ at(t+delay(),()=>{nv.th=snaps[0].th;nv.ok=true;onFixed(snaps)});
+}
+function ping(){
+ const c1=clientClock(t);
+ if(lost())return;
+ at(t+delay(),()=>{const hostT=t;if(lost())return;
+  at(t+delay(),()=>{const c2=clientClock(t);
+   fx.pings.push({rtt:c2-c1,off:hostT-(c1+c2)/2});if(fx.pings.length>6)fx.pings.shift();
+   fx.off=fx.pings.reduce((a,b)=>b.rtt<a.rtt?b:a).off;});});
+}
+function step(h){
+ t+=h;th+=omega(t)*h;
+ while(t>=nextSend){hostSend();nextSend+=1000/P.rate}
+ while(t>=nextPing){ping();nextPing+=500}
+ while(ev.length&&ev[0].when<=t)ev.shift().fn();
+}
+function fixedTarget(){
+ const s=fx.latest;if(!s)return null;
+ if(!M.pred)return s.th;
+ const hostNow=clientClock(t)+(M.sync?fx.off:0);
+ const age=Math.max(-200,Math.min(hostNow-s.t,3000));
+ return s.th+s.w*age+0.5*s.a*age*age;
+}
+function frame(dt){
+ const target=fixedTarget();
+ if(target!==null){
+  if(fx.lastTarget!==null){
+   const expected=fx.lastTarget, jump=target-expected;
+   // a jump is the part of the change not explained by normal motion
+   const normal=omega(t)*dt, extra=jump-normal;
+   if(Math.abs(extra)>W*15){fx.jumps.push(t);if(M.smooth)fx.corr-=extra}
+  }
+  fx.lastTarget=target;
+  fx.corr*=M.smooth?Math.exp(-dt/100):0;
+  fx.disp=target+fx.corr;
+ }
+ if(nv.ok||fx.latest){
+  const ne=Math.abs(nv.th-th)/W, fe=Math.abs(fx.disp-th)/W;
+  samples.push({t,n:ne,f:fe});
+  while(samples.length&&samples[0].t<t-15000)samples.shift();
+ }
+ while(fx.jumps.length&&fx.jumps[0]<t-10000)fx.jumps.shift();
+}
+
+/* ---------- drawing ---------- */
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function fit(c){const r=c.getBoundingClientRect(),d=devicePixelRatio||1;if(c.width!==Math.round(r.width*d)||c.height!==Math.round(r.height*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d)}const x=c.getContext('2d');x.setTransform(d,0,0,d,0,0);return [x,r.width,r.height]}
+function colors(){const s=getComputedStyle(document.body);return{ink:s.color,grey:css('--grey'),red:'#e4002b',line:css('--line'),bg:s.backgroundColor}}
+function drawTrack(C){
+ const [x,w,h]=fit($('track'));x.clearRect(0,0,w,h);
+ const cx=w/2,cy=h/2,R=Math.min(w,h)/2-34;
+ x.lineWidth=22;x.strokeStyle=C.line;x.beginPath();x.arc(cx,cy,R,0,7);x.stroke();
+ x.lineWidth=1;x.strokeStyle=C.grey;x.setLineDash([3,7]);x.beginPath();x.arc(cx,cy,R,0,7);x.stroke();x.setLineDash([]);
+ const pos=a=>[cx+R*Math.cos(a-Math.PI/2),cy+R*Math.sin(a-Math.PI/2)];
+ // gap arcs
+ const arc=(a,b,col)=>{x.strokeStyle=col;x.lineWidth=5;x.beginPath();const s=Math.min(a,b)-Math.PI/2,e=Math.max(a,b)-Math.PI/2;x.arc(cx,cy,R,s,e);x.stroke()};
+ if(nv.ok)arc(nv.th,th,C.red+'88');
+ const dot=(a,r,fill,stroke)=>{const [px,py]=pos(a);x.beginPath();x.arc(px,py,r,0,7);if(fill){x.fillStyle=fill;x.fill()}if(stroke){x.lineWidth=4;x.strokeStyle=stroke;x.stroke()}};
+ dot(th,17,null,C.grey);
+ if(nv.ok)dot(nv.th,9,C.red);
+ if(fx.latest)dot(fx.disp,7,C.ink);
+ // centre readout
+ const last=samples[samples.length-1];
+ x.fillStyle=C.ink;x.textAlign='center';x.textBaseline='middle';
+ x.font=`800 ${Math.max(28,R*0.28)}px Archivo, sans-serif`;
+ x.fillText(last?Math.round(last.f)+' ms':'–',cx,cy-R*0.08);
+ x.font=`500 ${Math.max(13,R*0.07)}px Archivo, sans-serif`;x.fillStyle=C.grey;
+ x.fillText('fixed client desync now',cx,cy+R*0.12);
+ x.fillStyle=C.red;x.fillText(last?'naive: '+Math.round(last.n)+' ms':'',cx,cy+R*0.25);
+}
+function drawChart(C){
+ const [x,w,h]=fit($('chart'));x.clearRect(0,0,w,h);
+ const L=40,B=20,T=8,iw=w-L-6,ih=h-B-T;
+ const vals=samples.map(s=>s.n).sort((a,b)=>a-b);
+ let ym=Math.max(50,vals[Math.floor(vals.length*0.98)]||50);ym=Math.ceil(ym/50)*50;
+ x.font='12px Archivo, sans-serif';x.fillStyle=C.grey;x.strokeStyle=C.line;x.lineWidth=1;x.textAlign='right';x.textBaseline='middle';
+ for(let i=0;i<=4;i++){const v=ym*i/4,y=T+ih-ih*i/4;x.beginPath();x.moveTo(L,y);x.lineTo(L+iw,y);x.stroke();x.fillText(Math.round(v)+'',L-6,y)}
+ x.textAlign='center';x.textBaseline='top';
+ for(let s=0;s<=15;s+=5)x.fillText(s===0?'now':'-'+s+'s',L+iw-iw*s/15,T+ih+5);
+ const line=(k,col,wd)=>{x.strokeStyle=col;x.lineWidth=wd;x.beginPath();samples.forEach((s,i)=>{const px=L+iw-(t-s.t)/15000*iw,py=T+ih-Math.min(s[k],ym)/ym*ih;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()};
+ line('n',C.red,1.5);line('f',C.ink,2);
+}
+function stats(){
+ const win=samples.filter(s=>s.t>t-10000);if(win.length<10)return;
+ const agg=k=>{const a=win.map(s=>s[k]).sort((p,q)=>p-q);return{avg:a.reduce((p,q)=>p+q,0)/a.length,p95:a[Math.floor(a.length*0.95)]}};
+ const n=agg('n'),f=agg('f'),g=Math.max(0,1-f.avg/n.avg);
+ $('nAvg').textContent=Math.round(n.avg)+' ms';$('nP95').textContent='worst 5%: '+Math.round(n.p95)+' ms';
+ $('fAvg').textContent=Math.round(f.avg)+' ms';$('fP95').textContent='worst 5%: '+Math.round(f.p95)+' ms';
+ $('gain').textContent=Math.round(g*100)+'%';
+ $('jumps').textContent='fixed client: '+(fx.jumps.length/10).toFixed(1)+' corrections/s'+(M.smooth?', smoothed':', visible as jumps');
+ const on=FX.filter(f=>M[f.k]).length;
+ $('headline').textContent=on===0?'No fixes on: both clients lag by the full network trip':
+  `Fixes cut desync from ${Math.round(n.avg)} ms to ${Math.round(f.avg)} ms`;
+}
+
+let last=performance.now(),acc=0;
+function loop(now){
+ let dt=Math.min(now-last,50);last=now;
+ if(!paused){acc+=dt;let h=2;while(acc>=h){step(h);acc-=h}frame(dt)}
+ const C=colors();drawTrack(C);drawChart(C);
+ if(!paused&&(now|0)%4===0)stats();
+ requestAnimationFrame(loop);
+}
+setInterval(()=>{if(!paused)stats()},400);
+$('pause').addEventListener('click',e=>{paused=!paused;e.target.textContent=paused?'Resume':'Pause';last=performance.now()});
+$('reset').addEventListener('click',()=>{reset();$('meas').textContent=''});
+
+/* ---------- measure real connection ---------- */
+$('measure').addEventListener('click',async e=>{
+ const b=e.target;b.disabled=true;const out=$('meas');const rtts=[];let fails=0;
+ for(let i=0;i<15;i++){
+  out.textContent=`Measuring… ${i+1}/15`;
+  const s=performance.now();
+  try{await fetch(location.href.split('#')[0],{cache:'no-store',method:'HEAD'});rtts.push(performance.now()-s)}catch(err){fails++}
+  await new Promise(r=>setTimeout(r,120));
+ }
+ b.disabled=false;
+ if(rtts.length<3){out.textContent='Could not reach the server from inside this page, so nothing was measured. Pick a preset instead.';return}
+ rtts.sort((a,b)=>a-b);
+ const med=rtts[rtts.length>>1],min=rtts[0];
+ const jit=rtts.slice(1).reduce((a,v,i)=>a+Math.abs(v-rtts[i]),0)/(rtts.length-1);
+ P.lat=Math.round(min/2);P.jit=Math.round(Math.max(1,(med-min)/2+jit/2));P.loss=Math.round(fails/15*100);
+ syncUI();save();
+ out.textContent=`Your link to this page's server: ${Math.round(med)} ms round trip (best ${Math.round(min)} ms), about ${P.jit} ms jitter, ${P.loss}% failed. Loaded into the sliders.`;
+});
+
+syncUI();requestAnimationFrame(loop);
+$('copy').addEventListener('click',async e=>{try{await navigator.clipboard.writeText($('snippet').textContent);e.target.textContent='Copied'}catch(err){e.target.textContent='Select and copy'}setTimeout(()=>e.target.textContent='Copy',1600)});
+}
+</script>
+</body></html>
