@@ -9,13 +9,14 @@ It does two things:
 
 > Desync Killer does **not** change how your game works or how it talks to its server. Nothing can fix a game's netcode from outside the game. What it can do is show you what's going wrong so you fix the right thing: Wi-Fi, uploads hogging your connection, your router, or your internet provider.
 
-## The three tabs
+## The tabs
 
 | Tab | What it shows |
 |---|---|
 | **Desync sim** | A host moves a marker around a track. A naive client and a fixed client follow it over a simulated network. Toggle five fixes and watch desync drop. |
 | **Me vs Server** | Your player ("Me") against where the server thinks you are. Play it with **WASD / arrow keys + Space** to dodge, or let the bot play. Every time the server pulls you back, a "PULLED BACK" arrow shows how far. |
 | **Rubber-band check** | Pings a real server 4 times a second for 1–10 minutes and graphs lag spikes and lost packets, then explains the likely cause in plain words. Run it *while you play*. |
+| **About** | Version, links to follow my work, and the source code. |
 
 ## Build and run (Windows 10 / 11)
 
@@ -55,6 +56,15 @@ Common fixes, roughly in order of impact: use an Ethernet cable instead of Wi-Fi
 | `build.bat` | Compiles the app and launches it |
 | `DesyncKiller.ico` | App icon, built into the .exe |
 | `web/index.html` | Browser version of the desync simulator |
+
+## About
+
+Made by **saatuoi**. Follow my work:
+
+- X: [@sokeethh](https://x.com/sokeethh)
+- YouTube: [@saatuoi](https://www.youtube.com/@saatuoi)
+
+Found a bug or have an idea? Message me on X or [open an issue](https://github.com/saatuoi/desync-killer/issues).
 
 ## License
 

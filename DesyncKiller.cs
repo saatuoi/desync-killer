@@ -19,7 +19,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A; }
 class Ev { public double When; public Action Fn; }
@@ -382,7 +382,13 @@ class MainForm : Form
     int mode;
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
-    Control view0, view1, view2;
+    Control view0, view1, view2, view3;
+    TableLayoutPanel rootT;
+    const string AppVersion = "1.3";
+    static readonly string[,] Links = {
+        { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
+        { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
+        { "GitHub (source code)", "saatuoi/desync-killer", "https://github.com/saatuoi/desync-killer" } };
     FlowLayoutPanel gNet, gFix0, gActs, gTest0, gFix1, gRB;
     Button[] modeBtns;
     DBPanel arena, rbGraph;
@@ -412,14 +418,14 @@ class MainForm : Form
 
         LoadSettings();
 
-        TableLayoutPanel root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Padding = new Padding(Px(16), 0, Px(8), Px(10)) };
+        TableLayoutPanel root = rootT = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Padding = new Padding(Px(16), 0, Px(8), Px(10)) };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(440)));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         Panel host = new Panel { Dock = DockStyle.Fill };
-        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2();
-        host.Controls.Add(view0); host.Controls.Add(view1); host.Controls.Add(view2);
+        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3();
+        host.Controls.Add(view0); host.Controls.Add(view1); host.Controls.Add(view2); host.Controls.Add(view3);
         root.Controls.Add(host, 0, 0);
 
         FlowLayoutPanel side = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(12), Px(4), 0, 0) };
@@ -431,9 +437,9 @@ class MainForm : Form
         header.Paint += (s, e) => { using (SolidBrush b = new SolidBrush(RedC)) e.Graphics.FillRectangle(b, 0, 0, header.Width, Px(4)); };
         Label title = new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true, Location = new Point(Px(14), Px(12)) };
         FlowLayoutPanel tabs = new FlowLayoutPanel { AutoSize = true, Location = new Point(Px(18), Px(56)), WrapContents = false };
-        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check" };
-        modeBtns = new Button[3];
-        for (int i = 0; i < 3; i++)
+        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "About" };
+        modeBtns = new Button[4];
+        for (int i = 0; i < 4; i++)
         {
             int idx = i;
             Button b = Btn(tn[i]);
@@ -448,7 +454,7 @@ class MainForm : Form
         Controls.Add(header);
 
         SyncUI();
-        SetMode(Math.Max(0, Math.Min(2, Program.StartMode)));
+        SetMode(Math.Max(0, Math.Min(3, Program.StartMode)));
         timer.Interval = 15;
         timer.Tick += Tick;
         timer.Start();
@@ -508,6 +514,37 @@ class MainForm : Form
             Text = "Start a check, then go play. It pings 4 times a second and catches the spikes and loss bursts that cause rubber-banding." };
         v.Controls.Add(rbGraph); v.Controls.Add(rbVerdict); v.Controls.Add(rbStats); v.Controls.Add(rbHead);
         return v;
+    }
+
+    Control BuildView3()
+    {
+        FlowLayoutPanel v = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(4), Px(16), 0, Px(16)) };
+        int W = Px(620);
+        v.Controls.Add(new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 30f, FontStyle.Bold), AutoSize = true });
+        v.Controls.Add(new Label { Text = "Version " + AppVersion + "   |   made by saatuoi", ForeColor = Grey, AutoSize = true, Margin = new Padding(Px(4), 0, 0, Px(14)) });
+        v.Controls.Add(new Label { Text = "A tool for seeing how network desync and rubber-banding happen, and for checking whether your own connection is the cause. Free and open source.", AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 11f), Margin = new Padding(Px(4), 0, 0, Px(6)) });
+        v.Controls.Add(new Label { Text = "Follow my work", Font = new Font("Segoe UI", 15f, FontStyle.Bold), AutoSize = true, Margin = new Padding(Px(2), Px(22), 0, Px(10)) });
+        for (int i = 0; i < Links.GetLength(0); i++)
+        {
+            string url = Links[i, 2];
+            Button b = Btn(Links[i, 0] + "     " + Links[i, 1]);
+            b.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
+            b.AutoSize = false; b.Width = Px(420); b.Height = Px(52);
+            b.TextAlign = ContentAlignment.MiddleLeft; b.Padding = new Padding(Px(12), 0, 0, 0);
+            b.Margin = new Padding(Px(4), 0, 0, Px(4));
+            if (i == 0) { b.BackColor = RedC; b.ForeColor = Color.White; b.FlatAppearance.BorderColor = RedC; b.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 30, 65); }
+            b.Click += (s, e) => OpenLink(url);
+            v.Controls.Add(b);
+            v.Controls.Add(new Label { Text = url, ForeColor = Grey, AutoSize = true, Margin = new Padding(Px(6), 0, 0, Px(12)) });
+        }
+        v.Controls.Add(new Label { Text = "Found a bug or have an idea? Message me on X or open an issue on GitHub.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(4), Px(16), 0, 0) });
+        return v;
+    }
+
+    void OpenLink(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch { try { Clipboard.SetText(url); MessageBox.Show(this, "Couldn't open your browser, so the link was copied:\n" + url, "Desync Killer"); } catch { } }
     }
 
     Panel MakeStat(string caption, Color col, out Label big, out Label small)
@@ -698,11 +735,12 @@ class MainForm : Form
     void SetMode(int m)
     {
         mode = m;
-        view0.Visible = m == 0; view1.Visible = m == 1; view2.Visible = m == 2;
-        gNet.Visible = m != 2; gActs.Visible = m != 2;
+        view0.Visible = m == 0; view1.Visible = m == 1; view2.Visible = m == 2; view3.Visible = m == 3;
+        rootT.ColumnStyles[1].Width = m == 3 ? 0 : Px(440);
+        gNet.Visible = m < 2; gActs.Visible = m < 2;
         gFix0.Visible = m == 0; gTest0.Visible = m == 0;
         gFix1.Visible = m == 1; gRB.Visible = m == 2;
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 4; i++)
         {
             modeBtns[i].BackColor = i == m ? Ink : BG;
             modeBtns[i].ForeColor = i == m ? BG : Ink;
@@ -876,7 +914,7 @@ class MainForm : Form
             arena.Invalidate();
             if (++statTick % 25 == 0) UpdateMvsStats();
         }
-        else
+        else if (mode == 2)
         {
             if (++statTick % 16 == 0) { rbGraph.Invalidate(); UpdateRBStats(); }
         }
