@@ -652,7 +652,7 @@ class MainForm : Form
             {
                 Panel row = new Panel { Width = W, Height = Px(36), Margin = new Padding(Px(18), 0, 0, Px(4)) };
                 Label nl = new Label { Text = "Copies per packet", AutoSize = false, Width = Px(125), Height = Px(30), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft };
-                TrackBar ct = new TrackBar { Minimum = 2, Maximum = 60, Value = Math.Max(2, Math.Min(60, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
+                TrackBar ct = new TrackBar { Minimum = 2, Maximum = 256, Value = Math.Max(2, Math.Min(256, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
                 Label cv = new Label { Text = "x" + ct.Value, AutoSize = false, Width = Px(50), Height = Px(30), Location = new Point(Px(318), Px(3)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
                 ct.ValueChanged += (s2, e2) => { mvs.Copies = ct.Value; cv.Text = "x" + ct.Value; };
                 row.Controls.Add(nl); row.Controls.Add(ct); row.Controls.Add(cv);
