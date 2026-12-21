@@ -376,7 +376,7 @@ class MainForm : Form
     static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
     static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
     static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
-    static readonly int[] SMax = { 1500, 500, 30, 60, 2000, 50 };
+    static readonly int[] SMax = { 1500, 500, 30, 500, 2000, 50 };
     static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
 
     static readonly string[] FKey = { "sync", "stale", "pred", "red", "smooth" };
