@@ -16,6 +16,7 @@ It does two things:
 | **Desync sim** | A host moves a marker around a track. A naive client and a fixed client follow it over a simulated network. Toggle five fixes and watch desync drop. |
 | **Me vs Server** | Your player ("Me") against where the server thinks you are. Play it with **WASD / arrow keys + Space** to dodge, or let the bot play. Every time the server pulls you back, a "PULLED BACK" arrow shows how far. |
 | **Rubber-band check** | Pings a real server 4 times a second for 1–10 minutes and graphs lag spikes and lost packets, then explains the likely cause in plain words. Run it *while you play*. |
+| **Settings** | Start with Windows, run hidden in the system tray, watch your connection in the background with notifications for packet-loss bursts, and save logs. |
 | **About** | Version, links to follow my work, and the source code. |
 
 ## Build and run (Windows 10 / 11)
@@ -31,6 +32,12 @@ If Windows shows *"Windows protected your PC"*, click **More info → Run anyway
 If the build says the compiler wasn't found, turn on **.NET Framework 4.8 Advanced Services** in *Turn Windows features on or off*, then run `build.bat` again.
 
 Settings are saved in `%APPDATA%\DesyncKiller\settings.txt`.
+
+## Background mode
+
+In the **Settings** tab you can make Desync Killer start with Windows, wait in the system tray, and watch your connection (1 ping per second) while you play. It shows a Windows notification when packets are lost in bursts, which is when rubber-banding happens. Every check can be saved as a daily CSV log in `Documents\Desync Killer`, and **Save report** writes a summary you can share. Right-click the tray icon to open the app, start or stop a check, or exit.
+
+Background mode only watches and records. It doesn't change your game or its network traffic.
 
 ## Web version
 

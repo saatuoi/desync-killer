@@ -14,12 +14,13 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using System.Reflection;
 
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A; }
 class Ev { public double When; public Action Fn; }
@@ -290,30 +291,59 @@ class MvS
 // ---------- Rubber-band check: long real ping monitor ----------
 class RBCheck
 {
-    public readonly List<double> Rtt = new List<double>(); // -1 = lost
+    public readonly List<double> Rtt = new List<double>(); // rolling window, -1 = lost
     public volatile bool Running;
-    public int Total;
-    public string Host = "";
+    public int Total;            // samples planned, 0 = until stopped
+    public int Window = 2400;    // samples kept for the graph and stats
+    public int IntervalMs = 250;
+    public int Done, Lost, Bursts;
+    public volatile int BurstEvents;
+    public double LastRtt = -1;
+    public string Host = "", LogPath;
+    public DateTime Started;
     public readonly object Lk = new object();
 
-    public void Start(string host, int seconds, Action done)
+    public void Start(string host, int seconds, int intervalMs, string logPath, Action done)
     {
         lock (Lk) Rtt.Clear();
-        Host = host; Total = seconds * 4; Running = true;
+        Host = host; IntervalMs = intervalMs; Total = seconds > 0 ? seconds * 1000 / intervalMs : 0;
+        Window = Total > 0 ? Total : 600;
+        Done = Lost = Bursts = 0; LastRtt = -1; LogPath = logPath; Started = DateTime.Now; Running = true;
         Thread th = new Thread(() =>
         {
+            StreamWriter log = null;
+            try
+            {
+                if (LogPath != null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
+                    bool fresh = !File.Exists(LogPath);
+                    log = new StreamWriter(LogPath, true); log.AutoFlush = true;
+                    if (fresh) log.WriteLine("time,server,ping_ms");
+                }
+            }
+            catch { log = null; }
+            int run = 0;
             using (Ping p = new Ping())
             {
                 Stopwatch w = Stopwatch.StartNew();
-                for (int i = 0; i < Total && Running; i++)
+                for (int i = 0; (Total == 0 || i < Total) && Running; i++)
                 {
                     double r = -1;
                     try { PingReply rep = p.Send(Host, 1000); if (rep.Status == IPStatus.Success) r = rep.RoundtripTime; } catch { }
-                    lock (Lk) Rtt.Add(r);
-                    int wait = (int)((i + 1) * 250 - w.ElapsedMilliseconds);
-                    if (wait > 0) Thread.Sleep(wait);
+                    lock (Lk)
+                    {
+                        Rtt.Add(r); if (Rtt.Count > Window) Rtt.RemoveAt(0);
+                        Done++; LastRtt = r;
+                        if (r < 0) { Lost++; run++; if (run == 2) { Bursts++; BurstEvents++; } } else run = 0;
+                    }
+                    if (log != null)
+                        try { log.WriteLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) + "," + Host + "," + (r < 0 ? "lost" : r.ToString(CultureInfo.InvariantCulture))); } catch { }
+                    long wait = (long)(i + 1) * IntervalMs - w.ElapsedMilliseconds;
+                    if (wait > 0) Thread.Sleep((int)wait);
                 }
             }
+            if (log != null) try { log.Dispose(); } catch { }
             Running = false;
             done();
         });
@@ -382,9 +412,18 @@ class MainForm : Form
     int mode;
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
-    Control view0, view1, view2, view3;
+    Control view0, view1, view2, view3, viewSet;
+    Control[] views;
+    // background / startup / saving
+    NotifyIcon tray; ContextMenuStrip trayMenu; ToolStripMenuItem trayRbItem;
+    bool allowShow = true, reallyExit, trayHintShown;
+    bool setStartHidden = true, setBgMonitor = true, setCloseToTray = true, setNotify = true, setLog = true;
+    string LoadedRbHost; int loadedRbDur = 1;
+    int trayTick, lastBurstSeen; DateTime lastAlert = DateTime.MinValue;
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "1.3";
+    const string AppVersion = "1.4";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -417,6 +456,8 @@ class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
 
         LoadSettings();
+        allowShow = !(Program.Background && setStartHidden);
+        if (IsStartupOn()) SetStartup(true); // keep the startup entry pointing at this copy of the app
 
         TableLayoutPanel root = rootT = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Padding = new Padding(Px(16), 0, Px(8), Px(10)) };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -424,8 +465,9 @@ class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         Panel host = new Panel { Dock = DockStyle.Fill };
-        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3();
-        host.Controls.Add(view0); host.Controls.Add(view1); host.Controls.Add(view2); host.Controls.Add(view3);
+        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3(); viewSet = BuildViewSettings();
+        views = new Control[] { view0, view1, view2, viewSet, view3 };
+        foreach (Control c in views) host.Controls.Add(c);
         root.Controls.Add(host, 0, 0);
 
         FlowLayoutPanel side = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(12), Px(4), 0, 0) };
@@ -437,9 +479,9 @@ class MainForm : Form
         header.Paint += (s, e) => { using (SolidBrush b = new SolidBrush(RedC)) e.Graphics.FillRectangle(b, 0, 0, header.Width, Px(4)); };
         Label title = new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true, Location = new Point(Px(14), Px(12)) };
         FlowLayoutPanel tabs = new FlowLayoutPanel { AutoSize = true, Location = new Point(Px(18), Px(56)), WrapContents = false };
-        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "About" };
-        modeBtns = new Button[4];
-        for (int i = 0; i < 4; i++)
+        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "Settings", "About" };
+        modeBtns = new Button[5];
+        for (int i = 0; i < 5; i++)
         {
             int idx = i;
             Button b = Btn(tn[i]);
@@ -454,10 +496,12 @@ class MainForm : Form
         Controls.Add(header);
 
         SyncUI();
-        SetMode(Math.Max(0, Math.Min(3, Program.StartMode)));
+        SetMode(Math.Max(0, Math.Min(4, Program.StartMode)));
         timer.Interval = 15;
         timer.Tick += Tick;
         timer.Start();
+        CreateTray();
+        if (Program.Background && setBgMonitor) StartRB(rbHost.Text.Trim(), 4);
     }
 
     Control BuildView0()
@@ -644,7 +688,7 @@ class MainForm : Form
         {
             int idx = i;
             CheckBox cb = new CheckBox { Text = MName[i], AutoSize = true, Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(0, Px(2), 0, 0), Cursor = Cursors.Hand, Checked = true };
-            cb.CheckedChanged += (s, e) => { if (loading) return; SetMFix(MKey[idx], cb.Checked); };
+            cb.CheckedChanged += (s, e) => { if (loading) return; SetMFix(MKey[idx], cb.Checked); SaveSettings(); };
             Label d = new Label { Text = MDesc[i], ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), 0, 0, Px(4)), Font = new Font("Segoe UI", 8.5f) };
             checks1[MKey[i]] = cb;
             gFix1.Controls.Add(cb); gFix1.Controls.Add(d);
@@ -652,9 +696,9 @@ class MainForm : Form
             {
                 Panel row = new Panel { Width = W, Height = Px(36), Margin = new Padding(Px(18), 0, 0, Px(4)) };
                 Label nl = new Label { Text = "Copies per packet", AutoSize = false, Width = Px(125), Height = Px(30), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft };
-                TrackBar ct = new TrackBar { Minimum = 2, Maximum = 2000, LargeChange = 50, Value = Math.Max(2, Math.Min(2000, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
+                TrackBar ct = new TrackBar { Minimum = 2, Maximum = 9000, LargeChange = 100, Value = Math.Max(2, Math.Min(9000, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
                 Label cv = new Label { Text = "x" + ct.Value, AutoSize = false, Width = Px(60), Height = Px(30), Location = new Point(Px(318), Px(3)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
-                ct.ValueChanged += (s2, e2) => { mvs.Copies = ct.Value; cv.Text = "x" + ct.Value; };
+                ct.ValueChanged += (s2, e2) => { mvs.Copies = ct.Value; cv.Text = "x" + ct.Value; if (!loading) SaveSettings(); };
                 row.Controls.Add(nl); row.Controls.Add(ct); row.Controls.Add(cv);
                 gFix1.Controls.Add(row);
             }
@@ -699,17 +743,28 @@ class MainForm : Form
         gRB.Controls.Add(Heading("Rubber-band check"));
         gRB.Controls.Add(Note("Ping your game server (or 1.1.1.1) while you actually play. Leave this window open in the background.", W));
         gRB.Controls.Add(new Label { Text = "Server address", AutoSize = true, Margin = new Padding(0, Px(10), 0, Px(2)) });
-        rbHost = new TextBox { Text = LoadedHost ?? "1.1.1.1", Width = Px(300), Font = new Font("Segoe UI", 11f), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
+        rbHost = new TextBox { Text = LoadedRbHost ?? LoadedHost ?? "1.1.1.1", Width = Px(300), Font = new Font("Segoe UI", 11f), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
         gRB.Controls.Add(rbHost);
         gRB.Controls.Add(new Label { Text = "How long", AutoSize = true, Margin = new Padding(0, Px(10), 0, Px(2)) });
         rbDur = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(160), Font = new Font("Segoe UI", 10.5f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
-        rbDur.Items.AddRange(new object[] { "1 minute", "2 minutes", "5 minutes", "10 minutes" });
-        rbDur.SelectedIndex = 1;
+        rbDur.Items.AddRange(new object[] { "1 minute", "2 minutes", "5 minutes", "10 minutes", "Until I stop it" });
+        rbDur.SelectedIndex = loadedRbDur >= 0 && loadedRbDur <= 4 ? loadedRbDur : 1;
+        rbDur.SelectedIndexChanged += (s, e) => SaveSettings();
+        rbHost.Leave += (s, e) => SaveSettings();
         gRB.Controls.Add(rbDur);
         rbBtn = Btn("Start check");
         rbBtn.Margin = new Padding(0, Px(12), 0, 0);
         rbBtn.Click += (s, e) => ToggleRB();
         gRB.Controls.Add(rbBtn);
+        FlowLayoutPanel saveRow = new FlowLayoutPanel { AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(0, Px(4), 0, 0) };
+        Button saveBtn = Btn("Save report");
+        saveBtn.FlatAppearance.BorderSize = 1;
+        saveBtn.Click += (s, e) => SaveReport();
+        Button logsBtn = Btn("Open saved logs");
+        logsBtn.FlatAppearance.BorderSize = 1;
+        logsBtn.Click += (s, e) => OpenDataDir();
+        saveRow.Controls.Add(saveBtn); saveRow.Controls.Add(logsBtn);
+        gRB.Controls.Add(saveRow);
         Label tipL = Note("Tip: run it once on Wi-Fi and once on a cable to compare.", W);
         tipL.Margin = new Padding(0, Px(4), 0, Px(20));
         gRB.Controls.Add(tipL);
@@ -735,12 +790,12 @@ class MainForm : Form
     void SetMode(int m)
     {
         mode = m;
-        view0.Visible = m == 0; view1.Visible = m == 1; view2.Visible = m == 2; view3.Visible = m == 3;
-        rootT.ColumnStyles[1].Width = m == 3 ? 0 : Px(440);
+        for (int i = 0; i < views.Length; i++) views[i].Visible = i == m;
+        rootT.ColumnStyles[1].Width = m >= 3 ? 0 : Px(440);
         gNet.Visible = m < 2; gActs.Visible = m < 2;
         gFix0.Visible = m == 0; gTest0.Visible = m == 0;
         gFix1.Visible = m == 1; gRB.Visible = m == 2;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 5; i++)
         {
             modeBtns[i].BackColor = i == m ? Ink : BG;
             modeBtns[i].ForeColor = i == m ? BG : Ink;
@@ -805,6 +860,17 @@ class MainForm : Form
                 if (eq < 0) continue;
                 string k = line.Substring(0, eq), v = line.Substring(eq + 1);
                 if (k == "host") { LoadedHost = v; continue; }
+                if (k == "rbhost") { LoadedRbHost = v; continue; }
+                if (Array.IndexOf(MKey, k) >= 0) { SetMFix(k, v == "1"); continue; }
+                int iv;
+                if (k == "copies" && int.TryParse(v, out iv)) { mvs.Copies = Math.Max(2, Math.Min(9000, iv)); continue; }
+                if (k == "rbdur" && int.TryParse(v, out iv)) { loadedRbDur = iv; continue; }
+                bool on = v == "1";
+                if (k == "starthidden") { setStartHidden = on; continue; }
+                if (k == "bgmonitor") { setBgMonitor = on; continue; }
+                if (k == "closetotray") { setCloseToTray = on; continue; }
+                if (k == "notify") { setNotify = on; continue; }
+                if (k == "log") { setLog = on; continue; }
                 if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
                 double d;
                 if (Array.IndexOf(SKey, k) >= 0 && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) SetVal(k, d);
@@ -821,6 +887,15 @@ class MainForm : Form
             foreach (string k in SKey) lines.Add(k + "=" + GetVal(k).ToString(CultureInfo.InvariantCulture));
             foreach (string k in FKey) lines.Add(k + "=" + (GetFix(k) ? "1" : "0"));
             if (hostBox != null) lines.Add("host=" + hostBox.Text.Trim());
+            foreach (string k in MKey) lines.Add(k + "=" + (GetMFix(k) ? "1" : "0"));
+            lines.Add("copies=" + mvs.Copies);
+            if (rbHost != null) lines.Add("rbhost=" + rbHost.Text.Trim());
+            if (rbDur != null) lines.Add("rbdur=" + rbDur.SelectedIndex);
+            lines.Add("starthidden=" + (setStartHidden ? "1" : "0"));
+            lines.Add("bgmonitor=" + (setBgMonitor ? "1" : "0"));
+            lines.Add("closetotray=" + (setCloseToTray ? "1" : "0"));
+            lines.Add("notify=" + (setNotify ? "1" : "0"));
+            lines.Add("log=" + (setLog ? "1" : "0"));
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
@@ -891,6 +966,8 @@ class MainForm : Form
         double now = sw.Elapsed.TotalMilliseconds;
         double dt = Math.Min(now - lastMs, 50);
         lastMs = now;
+        if (++trayTick % 60 == 0) UpdateTray();
+        if (!Visible) return; // hidden in the tray: only the connection watcher runs
         if (mode == 0)
         {
             if (!paused)
@@ -1036,16 +1113,64 @@ class MainForm : Form
     void ToggleRB()
     {
         if (rb.Running) { rb.Running = false; rbBtn.Text = "Start check"; return; }
-        string host = rbHost.Text.Trim();
+        StartRB(rbHost.Text.Trim(), rbDur.SelectedIndex);
+    }
+
+    void StartRB(string host, int idx)
+    {
+        if (rb.Running) return;
         if (host.Length == 0) { rbVerdict.Text = "Type a server address first."; return; }
-        int[] secs = { 60, 120, 300, 600 };
+        idx = Math.Max(0, Math.Min(4, idx));
+        int[] secs = { 60, 120, 300, 600, 0 };
+        int interval = idx == 4 ? 1000 : 250;
+        string log = setLog ? Path.Combine(DataDir, "ping-log-" + DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".csv") : null;
         rbBtn.Text = "Stop";
-        rbHead.Text = "Checking " + host + "... go play, this keeps running in the background.";
+        rbHead.Text = "Checking " + host + (idx == 4 ? " until you stop it" : "") + "... go play, this keeps running in the background.";
         rbVerdict.Text = "";
-        rb.Start(host, secs[rbDur.SelectedIndex], () =>
+        rb.Start(host, secs[idx], interval, log, () =>
         {
             try { BeginInvoke((Action)(() => { rbBtn.Text = "Start check"; UpdateRBStats(); rbGraph.Invalidate(); })); } catch { }
         });
+    }
+
+    static string FmtDur(double secs)
+    {
+        TimeSpan t = TimeSpan.FromSeconds(Math.Round(secs));
+        return t.TotalHours >= 1 ? (int)t.TotalHours + "h " + t.Minutes.ToString("00") + "m" : t.Minutes + "m " + t.Seconds.ToString("00") + "s";
+    }
+
+    void OpenDataDir()
+    {
+        try { Directory.CreateDirectory(DataDir); Process.Start("explorer.exe", "\"" + DataDir + "\""); } catch { }
+    }
+
+    void SaveReport()
+    {
+        List<double> all;
+        lock (rb.Lk) all = new List<double>(rb.Rtt);
+        if (all.Count == 0) { rbVerdict.Text = "Run a check first, then save the report."; return; }
+        try
+        {
+            Directory.CreateDirectory(DataDir);
+            string path = Path.Combine(DataDir, "report-" + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture) + ".txt");
+            List<string> L = new List<string>();
+            L.Add("Desync Killer " + AppVersion + " - Rubber-band check report");
+            L.Add("Server:  " + rb.Host);
+            L.Add("Started: " + rb.Started.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+            L.Add("Saved:   " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+            L.Add("");
+            L.Add(rbStats.Text.Replace("   |   ", "\r\n"));
+            L.Add("");
+            L.Add("What it means:");
+            L.Add(rbVerdict.Text);
+            L.Add("");
+            L.Add("Samples, one every " + rb.IntervalMs + " ms (ping in ms, \"lost\" = no reply):");
+            foreach (double v in all) L.Add(v < 0 ? "lost" : v.ToString(CultureInfo.InvariantCulture));
+            File.WriteAllLines(path, L.ToArray());
+            try { Process.Start("explorer.exe", "/select,\"" + path + "\""); } catch { }
+            rbHead.Text = "Report saved to Documents\\Desync Killer.";
+        }
+        catch (Exception ex) { rbVerdict.Text = "Couldn't save the report: " + ex.Message; }
     }
 
     void UpdateRBStats()
@@ -1065,8 +1190,10 @@ class MainForm : Form
         }
         if (jn > 0) jit /= jn;
         double lossPct = 100.0 * lost / all.Count;
-        double secsDone = all.Count / 4.0;
-        string prog = rb.Running ? Math.Round(secsDone) + " of " + rb.Total / 4 + " s" : "Finished: " + Math.Round(secsDone) + " s";
+        double secsDone = all.Count * rb.IntervalMs / 1000.0, totalSecs = rb.Done * rb.IntervalMs / 1000.0;
+        string prog = rb.Total == 0
+            ? (rb.Running ? "Running for " : "Stopped after ") + FmtDur(totalSecs) + (totalSecs > secsDone + 1 ? " (stats: last 10 min)" : "")
+            : (rb.Running ? Math.Round(totalSecs) + " of " + rb.Total * rb.IntervalMs / 1000 + " s" : "Finished: " + Math.Round(totalSecs) + " s");
         if (ok.Count == 0)
         {
             rbStats.Text = prog + "   |   every ping failed";
@@ -1101,8 +1228,11 @@ class MainForm : Form
         if (iw < 50 || ih < 40) return;
         List<double> all;
         lock (rb.Lk) all = new List<double>(rb.Rtt);
-        int[] dsecs = { 60, 120, 300, 600 };
-        int total = rb.Total > 0 ? rb.Total : dsecs[Math.Max(0, rbDur.SelectedIndex)] * 4;
+        bool have = rb.Running || all.Count > 0;
+        int di = Math.Max(0, Math.Min(4, rbDur.SelectedIndex));
+        int[] dsecs = { 60, 120, 300, 600, 600 };
+        int interval = have ? rb.IntervalMs : (di == 4 ? 1000 : 250);
+        int total = have ? rb.Window : dsecs[di] * 1000 / interval;
         List<double> ok = new List<double>(); foreach (double v in all) if (v >= 0) ok.Add(v);
         ok.Sort();
         double ym = ok.Count > 0 ? Math.Max(100, ok[(int)(ok.Count * 0.99)] * 1.2) : 100;
@@ -1120,7 +1250,7 @@ class MainForm : Form
                 g.DrawString(Math.Round(ym * i / 4) + "", f, grey, L - 6 * S, y, right);
             }
             g.DrawString("ms", f, grey, 4, T);
-            int secs = total / 4;
+            int secs = total * interval / 1000;
             StringFormat c = new StringFormat { Alignment = StringAlignment.Center };
             int stepS = secs <= 60 ? 10 : secs <= 120 ? 20 : secs <= 300 ? 60 : 120;
             for (int sx = 0; sx <= secs; sx += stepS) g.DrawString(sx + "s", f, grey, L + iw * sx / secs, T + ih + 4 * S, c);
@@ -1267,7 +1397,126 @@ class MainForm : Form
         using (Pen p = new Pen(Ink, 2f * S)) g.DrawLines(p, pf);
     }
 
-    protected override void OnFormClosing(FormClosingEventArgs e) { SaveSettings(); base.OnFormClosing(e); }
+    protected override void SetVisibleCore(bool value)
+    {
+        if (!allowShow) { value = false; if (!IsHandleCreated) CreateHandle(); }
+        base.SetVisibleCore(value);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        SaveSettings();
+        if (!reallyExit && setCloseToTray && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            if (!trayHintShown)
+            {
+                trayHintShown = true;
+                try { tray.ShowBalloonTip(4000, "Desync Killer is still running", "It's in the system tray. Right-click the icon to open it or exit.", ToolTipIcon.Info); } catch { }
+            }
+            return;
+        }
+        rb.Running = false;
+        if (tray != null) { tray.Visible = false; tray.Dispose(); }
+        base.OnFormClosing(e);
+    }
+
+    // ---------- system tray ----------
+    void CreateTray()
+    {
+        trayMenu = new ContextMenuStrip();
+        trayMenu.Items.Add("Open Desync Killer", null, (s, e) => ShowFromTray());
+        trayRbItem = new ToolStripMenuItem("Start connection check", null, (s, e) => { if (rb.Running) ToggleRB(); else StartRB(rbHost.Text.Trim(), 4); });
+        trayMenu.Items.Add(trayRbItem);
+        trayMenu.Items.Add("Open saved logs", null, (s, e) => OpenDataDir());
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("Exit", null, (s, e) => { reallyExit = true; Close(); });
+        trayMenu.Opening += (s, e) => { trayRbItem.Text = rb.Running ? "Stop connection check" : "Start connection check (until stopped)"; };
+        tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "Desync Killer", ContextMenuStrip = trayMenu, Visible = true };
+        tray.DoubleClick += (s, e) => ShowFromTray();
+    }
+
+    void ShowFromTray()
+    {
+        allowShow = true;
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+        lastMs = sw.Elapsed.TotalMilliseconds;
+    }
+
+    void UpdateTray()
+    {
+        if (tray == null) return;
+        string t = "Desync Killer";
+        if (rb.Running)
+        {
+            double r = rb.LastRtt;
+            t = "Desync Killer: " + (r < 0 ? "ping lost" : "ping " + Math.Round(r) + " ms") + ", " + rb.Bursts + " loss bursts";
+        }
+        if (t.Length > 63) t = t.Substring(0, 63);
+        try { tray.Text = t; } catch { }
+        int ev = rb.BurstEvents;
+        if (ev != lastBurstSeen)
+        {
+            lastBurstSeen = ev;
+            if (setNotify && rb.Running && (DateTime.Now - lastAlert).TotalSeconds > 120)
+            {
+                lastAlert = DateTime.Now;
+                try { tray.ShowBalloonTip(6000, "Packet loss burst", "Your connection to " + rb.Host + " just dropped several packets in a row. This is when rubber-banding happens.", ToolTipIcon.Warning); } catch { }
+            }
+        }
+    }
+
+    // ---------- start with Windows ----------
+    static bool IsStartupOn()
+    {
+        try { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("DesyncKiller") != null; }
+        catch { return false; }
+    }
+
+    void SetStartup(bool on)
+    {
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+            {
+                if (on) k.SetValue("DesyncKiller", "\"" + Application.ExecutablePath + "\" --background");
+                else k.DeleteValue("DesyncKiller", false);
+            }
+        }
+        catch (Exception ex) { MessageBox.Show(this, "Couldn't change the startup setting: " + ex.Message, "Desync Killer"); }
+    }
+
+    // ---------- settings tab ----------
+    Control BuildViewSettings()
+    {
+        FlowLayoutPanel v = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(4), Px(16), 0, Px(16)) };
+        int W = Px(660);
+        v.Controls.Add(new Label { Text = "Settings", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, 0, 0, Px(10)) });
+        Action<string, string, bool, Action<bool>> opt = (text, desc, val, set) =>
+        {
+            CheckBox cb = new CheckBox { Text = text, Checked = val, AutoSize = true, Font = new Font("Segoe UI", 11f, FontStyle.Bold), Margin = new Padding(Px(4), Px(8), 0, 0), Cursor = Cursors.Hand };
+            cb.CheckedChanged += (s, e) => { set(cb.Checked); SaveSettings(); };
+            v.Controls.Add(cb);
+            v.Controls.Add(new Label { Text = desc, ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(24), 0, 0, Px(6)) });
+        };
+        v.Controls.Add(new Label { Text = "Background and startup", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(6), 0, 0) });
+        opt("Start Desync Killer when Windows starts", "Adds it to your startup apps. You can also turn it off later in Task Manager > Startup apps.", IsStartupOn(), on => SetStartup(on));
+        opt("Start hidden in the system tray", "When it starts with Windows, it waits in the tray (bottom-right, by the clock) instead of opening a window.", setStartHidden, on => setStartHidden = on);
+        opt("Watch my connection as soon as it starts with Windows", "Runs a Rubber-band check until you stop it: 1 ping per second, very light on your PC and network.", setBgMonitor, on => setBgMonitor = on);
+        opt("Keep running in the tray when I close the window", "Close the window and it keeps watching. Right-click the tray icon and choose Exit to quit.", setCloseToTray, on => setCloseToTray = on);
+        opt("Notify me when packet loss bursts happen", "A Windows notification, at most once every 2 minutes, so you know when your connection caused a rubber-band.", setNotify, on => setNotify = on);
+        v.Controls.Add(new Label { Text = "Saving", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(16), 0, 0) });
+        opt("Save every connection check to a log file", "One CSV file per day in Documents\\Desync Killer, which opens in Excel. Your slider and fix settings are always saved automatically.", setLog, on => setLog = on);
+        Button open = Btn("Open saved logs folder");
+        open.Margin = new Padding(Px(4), Px(10), 0, 0);
+        open.Click += (s, e) => OpenDataDir();
+        v.Controls.Add(open);
+        v.Controls.Add(new Label { Text = "Running in the background does not change your game or its network traffic. It watches and records your connection, so you can see whether rubber-banding comes from your connection or from the game.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(4), Px(22), 0, 0) });
+        return v;
+    }
 }
 
 static class Program
@@ -1275,11 +1524,16 @@ static class Program
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
     public static int StartMode;
+    public static bool Background;
 
     [STAThread]
     static void Main(string[] args)
     {
-        foreach (string a in args) if (a.StartsWith("--mode=")) int.TryParse(a.Substring(7), out StartMode);
+        foreach (string a in args)
+        {
+            if (a.StartsWith("--mode=")) int.TryParse(a.Substring(7), out StartMode);
+            if (a == "--background") Background = true;
+        }
         try { if (Environment.OSVersion.Version.Major >= 6) SetProcessDPIAware(); } catch { }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
