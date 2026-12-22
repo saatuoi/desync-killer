@@ -13,7 +13,7 @@ It does two things:
 
 | Tab | What it shows |
 |---|---|
-| **Desync sim** | A host moves a marker around a track. A naive client and a fixed client follow it over a simulated network. Toggle five fixes and watch desync drop. Compare prediction methods (linear, velocity + acceleration, damped, jerk-aware, or an adaptive blend that weights each by its recent accuracy) on smooth or dodging movement. |
+| **Desync sim** | A host moves a marker around a track. A naive client and a fixed client follow it over a simulated network. Toggle five fixes and watch desync drop. Compare prediction methods (wave, velocity + acceleration, damped, jerk-aware, or an adaptive blend that weights each by its recent accuracy) on smooth, dodging or strafing movement. The wave method finds the rhythm in back-and-forth movement and predicts the next swing. |
 | **Me vs Server** | Your player ("Me") against where the server thinks you are. Play it with **WASD / arrow keys + Space** to dodge, or let the bot play. Every time the server pulls you back, a "PULLED BACK" arrow shows how far. |
 | **Rubber-band check** | Pings a real server 4 times a second for 1–10 minutes and graphs lag spikes and lost packets, then explains the likely cause in plain words. Run it *while you play*. |
 | **Settings** | Start with Windows, run hidden in the system tray, watch your connection in the background with notifications for packet-loss bursts, and save logs. |

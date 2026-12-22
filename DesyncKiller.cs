@@ -20,9 +20,9 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
-class Snap { public int Seq; public double T, Th, W, A; }
+class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
 class Sample { public double T, N, F; }
 class PingS { public double Rtt, Off; }
@@ -33,10 +33,11 @@ class Sim
     public bool Sync = true, Stale = true, Pred = true, Red = true, Smooth = true;
     public const double W = 2 * Math.PI / 6000; // mean angular speed, rad per ms
 
-    // prediction: 0 linear, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 adaptive (best recent of 0-3)
+    // prediction: 0 wave, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 adaptive (blend of 0-3)
     public int PredMode = 4;
-    public bool Dodge;                           // erratic, chase-style movement
-    public static readonly string[] PredNames = { "Linear", "Velocity + acceleration", "Damped", "Jerk-aware", "Adaptive (best of all)" };
+    public int Move;                             // 0 smooth, 1 dodging (random), 2 strafing (steady back-and-forth)
+    public bool Dodge { get { return Move == 1; } }
+    public static readonly string[] PredNames = { "Wave (back-and-forth)", "Velocity + acceleration", "Damped", "Jerk-aware", "Adaptive (best of all)" };
     public readonly double[] Err = new double[4]; // recent error of each method, ms of motion
     public int Chosen = 1;
     const double TauD = 150;                     // how fast "Damped" lets acceleration fade, ms
@@ -62,8 +63,10 @@ class Sim
     }
 
     public static double Omega(double t) { return W * (1 + 0.6 * Math.Sin(t * 0.0013) + 0.35 * Math.Sin(t * 0.0037 + 1)); }
-    public double HostW() { return Dodge ? curW : Omega(T); }
-    double HostA() { return Dodge ? curA : (Omega(T + 1) - Omega(T - 1)) / 2; }
+    const double StrafeP = 1000; // one left-right cycle per second
+    static double StrafeW(double t) { return W * (0.4 + 1.5 * Math.Sin(2 * Math.PI * t / StrafeP)); }
+    public double HostW() { return Move == 1 ? curW : Move == 2 ? StrafeW(T) : Omega(T); }
+    double HostA() { return Move == 1 ? curA : Move == 2 ? W * 1.5 * (2 * Math.PI / StrafeP) * Math.Cos(2 * Math.PI * T / StrafeP) : (Omega(T + 1) - Omega(T - 1)) / 2; }
     double Clock(double x) { return x + Off + Drift * x / 1000; }
     public double Delay()
     {
@@ -84,7 +87,10 @@ class Sim
     {
         switch (m)
         {
-            case 0: return s.Th + s.W * age;
+            case 0: // wave: speed swings around its average like a spring, so predict the next swing
+                if (!s.Wave) goto default;
+                double k = Math.Sqrt(s.K2);
+                return s.Th + s.Vm * age + (s.W - s.Vm) * Math.Sin(k * age) / k + s.A * (1 - Math.Cos(k * age)) / s.K2;
             case 2: return s.Th + s.W * age + s.A * TauD * (age - TauD * (1 - Math.Exp(-age / TauD)));
             case 3:
                 double j = 0;
@@ -92,6 +98,35 @@ class Sim
                 return s.Th + s.W * age + 0.5 * s.A * age * age + j * age * age * age / 6;
             default: return s.Th + s.W * age + 0.5 * s.A * age * age;
         }
+    }
+
+    // find the rhythm of recent movement: average speed, and how fast speed swings around it
+    void FitWave(Snap s)
+    {
+        double vm = 0; int n = 0;
+        foreach (Snap r in recv) if (r.T <= s.T && r.T > s.T - 2000) { vm += r.W; n++; }
+        s.Wave = false;
+        if (n < 6) return;
+        vm /= n;
+        // in a wave, the change in acceleration pulls speed back toward its average: jerk = -k^2 * (speed - average)
+        double num = 0, den = 0; Snap prev = null;
+        foreach (Snap r in recv)
+        {
+            if (r.T <= s.T && r.T > s.T - 2000)
+            {
+                if (prev != null && r.T - prev.T > 0.5)
+                {
+                    double jerk = (r.A - prev.A) / (r.T - prev.T), d = (r.W + prev.W) / 2 - vm;
+                    num += jerk * d; den += d * d;
+                }
+                prev = r;
+            }
+        }
+        if (den <= 1e-12) return;
+        double k2 = -num / den;
+        const double kMin = 2 * Math.PI / 20000, kMax = 2 * Math.PI / 400; // swings between 0.4 s and 20 s
+        if (k2 < kMin * kMin) return;
+        s.Vm = vm; s.K2 = Math.Min(k2, kMax * kMax); s.Wave = true;
     }
 
     Snap Before(Snap s)
@@ -133,6 +168,7 @@ class Sim
                 while (k > 0 && recv[k - 1].Seq > s.Seq) k--;
                 recv.Insert(k, s);
                 if (recv.Count > 120) recv.RemoveAt(0);
+                FitWave(s);
                 if (k == recv.Count - 1) Score(s);
             }
         }
@@ -184,7 +220,7 @@ class Sim
             curA = (nw - curW) / h; curW = nw;
             Th += curW * h;
         }
-        else Th += Omega(T) * h;
+        else Th += (Move == 2 ? StrafeW(T) : Omega(T)) * h;
         while (T >= nextSend) { HostSend(); nextSend += 1000 / Rate; }
         while (T >= nextPing) { DoPing(); nextPing += 500; }
         while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
@@ -512,7 +548,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "1.5";
+    const string AppVersion = "1.6";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -782,7 +818,7 @@ class MainForm : Form
                     return c;
                 };
                 pick("Method", Sim.PredNames, sim.PredMode, v => { sim.PredMode = v; });
-                pick("Movement", new[] { "Smooth (driving)", "Dodging (chase)" }, sim.Dodge ? 1 : 0, v => { sim.Dodge = v == 1; sim.Reset(); acc = 0; });
+                pick("Movement", new[] { "Smooth (driving)", "Dodging (chase)", "Strafing (back and forth)" }, sim.Move, v => { sim.Move = v; sim.Reset(); acc = 0; });
                 predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
                 gFix0.Controls.Add(predInfo);
             }
@@ -980,7 +1016,8 @@ class MainForm : Form
                 if (k == "notify") { setNotify = on; continue; }
                 if (k == "log") { setLog = on; continue; }
                 if (k == "predmode" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(4, iv)); continue; }
-                if (k == "dodge") { sim.Dodge = on; continue; }
+                if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
+                if (k == "move" && int.TryParse(v, out iv)) { sim.Move = Math.Max(0, Math.Min(2, iv)); continue; }
                 if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
                 double d;
                 if (Array.IndexOf(SKey, k) >= 0 && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) SetVal(k, d);
@@ -1007,7 +1044,7 @@ class MainForm : Form
             lines.Add("notify=" + (setNotify ? "1" : "0"));
             lines.Add("log=" + (setLog ? "1" : "0"));
             lines.Add("predmode=" + sim.PredMode);
-            lines.Add("dodge=" + (sim.Dodge ? "1" : "0"));
+            lines.Add("move=" + sim.Move);
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
@@ -1413,7 +1450,7 @@ class MainForm : Form
             else if (sim.Err[0] == 0) predInfo.Text = "Scoring the methods...";
             else
             {
-                string[] sn = { "Linear", "Vel+acc", "Damped", "Jerk" };
+                string[] sn = { "Wave", "Vel+acc", "Damped", "Jerk" };
                 List<string> parts = new List<string>();
                 for (int i = 0; i < 4; i++) parts.Add(sn[i] + " " + sim.Err[i].ToString("0.0", CultureInfo.InvariantCulture) + (i == sim.Chosen ? " ms*" : " ms"));
                 predInfo.Text = (sim.PredMode == 4 ? "Adaptive is using: " + Sim.PredNames[sim.Chosen] + ".  " : "") + "Recent error: " + string.Join(", ", parts.ToArray()) + "  (* = in use)";
