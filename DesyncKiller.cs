@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A; }
 class Ev { public double When; public Action Fn; }
@@ -33,12 +33,22 @@ class Sim
     public bool Sync = true, Stale = true, Pred = true, Red = true, Smooth = true;
     public const double W = 2 * Math.PI / 6000; // mean angular speed, rad per ms
 
+    // prediction: 0 linear, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 adaptive (best recent of 0-3)
+    public int PredMode = 4;
+    public bool Dodge;                           // erratic, chase-style movement
+    public static readonly string[] PredNames = { "Linear", "Velocity + acceleration", "Damped", "Jerk-aware", "Adaptive (best of all)" };
+    public readonly double[] Err = new double[4]; // recent error of each method, ms of motion
+    public int Chosen = 1;
+    const double TauD = 150;                     // how fast "Damped" lets acceleration fade, ms
+
     readonly Random rng = new Random();
     public double T, Th;
     List<Ev> ev; int seq; List<Snap> hist; double nextSend, nextPing;
     public double NvTh; public bool NvOk;
     public Snap Latest; double fxOff; List<PingS> pings; double corr; double? lastTarget;
     public double Disp; public List<double> Jumps; public List<Sample> Samples;
+    List<Snap> recv; double ageEst;
+    double curW, curA, dodgeTarget, dodgeUntil;
 
     public Sim() { Reset(); }
 
@@ -47,9 +57,13 @@ class Sim
         T = 0; Th = 0; ev = new List<Ev>(); seq = 0; hist = new List<Snap>(); nextSend = 0; nextPing = 0;
         NvTh = 0; NvOk = false; Latest = null; fxOff = 0; pings = new List<PingS>(); corr = 0; lastTarget = null;
         Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
+        recv = new List<Snap>(); ageEst = 100; for (int i = 0; i < 4; i++) Err[i] = 0;
+        curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0;
     }
 
     public static double Omega(double t) { return W * (1 + 0.6 * Math.Sin(t * 0.0013) + 0.35 * Math.Sin(t * 0.0037 + 1)); }
+    public double HostW() { return Dodge ? curW : Omega(T); }
+    double HostA() { return Dodge ? curA : (Omega(T + 1) - Omega(T - 1)) / 2; }
     double Clock(double x) { return x + Off + Drift * x / 1000; }
     public double Delay()
     {
@@ -65,6 +79,46 @@ class Sim
         ev.Insert(i, new Ev { When = when, Fn = fn });
     }
 
+    // where snapshot s says the marker will be, age ms later; p is the snapshot before s (for jerk)
+    public static double Predict(int m, Snap s, Snap p, double age)
+    {
+        switch (m)
+        {
+            case 0: return s.Th + s.W * age;
+            case 2: return s.Th + s.W * age + s.A * TauD * (age - TauD * (1 - Math.Exp(-age / TauD)));
+            case 3:
+                double j = 0;
+                if (p != null && s.T - p.T > 0.5) j = (s.A - p.A) / (s.T - p.T);
+                return s.Th + s.W * age + 0.5 * s.A * age * age + j * age * age * age / 6;
+            default: return s.Th + s.W * age + 0.5 * s.A * age * age;
+        }
+    }
+
+    Snap Before(Snap s)
+    {
+        int i = recv.IndexOf(s);
+        return i > 0 ? recv[i - 1] : null;
+    }
+
+    // score every method: predict from an older snapshot to the newest one, about as far ahead as we really predict
+    void Score(Snap s)
+    {
+        Snap q = null; double bestGap = double.MaxValue;
+        foreach (Snap r in recv)
+        {
+            double gap = Math.Abs(s.T - ageEst - r.T);
+            if (r.T < s.T && gap < bestGap) { bestGap = gap; q = r; }
+        }
+        if (q == null || q == s) return;
+        Snap qp = Before(q);
+        double h = s.T - q.T;
+        for (int m = 0; m < 4; m++)
+        {
+            double e = Math.Abs(Predict(m, q, qp, h) - s.Th) / W;
+            Err[m] = Err[m] == 0 ? e : Err[m] * 0.95 + e * 0.05;
+        }
+    }
+
     void OnFixed(List<Snap> snaps)
     {
         int n = Red ? snaps.Count : 1;
@@ -73,12 +127,20 @@ class Sim
             Snap s = snaps[i];
             if (Stale && Latest != null && s.Seq <= Latest.Seq) continue;
             Latest = s;
+            if (!recv.Exists(x => x.Seq == s.Seq))
+            {
+                int k = recv.Count;
+                while (k > 0 && recv[k - 1].Seq > s.Seq) k--;
+                recv.Insert(k, s);
+                if (recv.Count > 120) recv.RemoveAt(0);
+                if (k == recv.Count - 1) Score(s);
+            }
         }
     }
 
     void HostSend()
     {
-        Snap s = new Snap { Seq = ++seq, T = T, Th = Th, W = Omega(T), A = (Omega(T + 1) - Omega(T - 1)) / 2 };
+        Snap s = new Snap { Seq = ++seq, T = T, Th = Th, W = HostW(), A = HostA() };
         hist.Insert(0, s);
         if (hist.Count > 3) hist.RemoveAt(3);
         List<Snap> snaps = new List<Snap>(hist);
@@ -108,7 +170,21 @@ class Sim
 
     public void Step(double h)
     {
-        T += h; Th += Omega(T) * h;
+        T += h;
+        if (Dodge)
+        {
+            if (T >= dodgeUntil) // new move: sprint, slow down, or cut back the other way
+            {
+                double r = rng.NextDouble();
+                dodgeTarget = r < 0.3 ? -W * (0.6 + rng.NextDouble() * 0.8) : W * (0.3 + rng.NextDouble() * 1.9);
+                dodgeUntil = T + 250 + rng.NextDouble() * 550;
+            }
+            double k = 1 - Math.Exp(-h / 60);
+            double nw = curW + (dodgeTarget - curW) * k;
+            curA = (nw - curW) / h; curW = nw;
+            Th += curW * h;
+        }
+        else Th += Omega(T) * h;
         while (T >= nextSend) { HostSend(); nextSend += 1000 / Rate; }
         while (T >= nextPing) { DoPing(); nextPing += 500; }
         while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
@@ -121,7 +197,19 @@ class Sim
         if (!Pred) return s.Th;
         double hostNow = Clock(T) + (Sync ? fxOff : 0);
         double age = Math.Max(-200, Math.Min(hostNow - s.T, 3000));
-        return s.Th + s.W * age + 0.5 * s.A * age * age;
+        if (age > 0) ageEst = ageEst * 0.995 + age * 0.005;
+        Snap b = Before(s);
+        if (PredMode != 4 || Err[0] == 0) { Chosen = PredMode == 4 ? 1 : PredMode; return Predict(Chosen, s, b, age); }
+        // adaptive: blend all methods, each weighted by how accurate it has been lately
+        double sum = 0, wsum = 0, best = 0; int bi = 1;
+        for (int i = 0; i < 4; i++)
+        {
+            double w = 1 / (Err[i] * Err[i] + 0.01);
+            sum += w * Predict(i, s, b, age); wsum += w;
+            if (w > best) { best = w; bi = i; }
+        }
+        Chosen = bi;
+        return sum / wsum;
     }
 
     public void Frame(double dt)
@@ -131,7 +219,7 @@ class Sim
         {
             if (lastTarget.HasValue)
             {
-                double extra = (target.Value - lastTarget.Value) - Omega(T) * dt;
+                double extra = (target.Value - lastTarget.Value) - HostW() * dt;
                 if (Math.Abs(extra) > W * 15) { Jumps.Add(T); if (Smooth) corr -= extra; }
             }
             lastTarget = target;
@@ -384,7 +472,7 @@ class MainForm : Form
     static readonly string[] FDesc = {
         "NTP-style pings estimate the host clock, so the age of each update is known",
         "Sequence numbers ignore late, out-of-order updates",
-        "Dead reckoning projects the last update forward to now",
+        "Projects the last update forward to now. Pick the method below",
         "Each packet repeats the last 2 snapshots, so one loss costs nothing",
         "Blends corrections over ~100 ms so the marker never jumps" };
 
@@ -413,6 +501,7 @@ class MainForm : Form
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
     Control view0, view1, view2, view3, viewSet;
+    Label predInfo;
     Control[] views;
     // background / startup / saving
     NotifyIcon tray; ContextMenuStrip trayMenu; ToolStripMenuItem trayRbItem;
@@ -423,7 +512,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "1.4";
+    const string AppVersion = "1.5";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -678,6 +767,25 @@ class MainForm : Form
             Label d = new Label { Text = FDesc[i], ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), 0, 0, Px(4)), Font = new Font("Segoe UI", 8.5f) };
             checks[FKey[i]] = cb;
             gFix0.Controls.Add(cb); gFix0.Controls.Add(d);
+            if (FKey[i] == "pred")
+            {
+                Func<string, string[], int, Action<int>, ComboBox> pick = (label, items, sel, set) =>
+                {
+                    Panel row = new Panel { Width = W - Px(18), Height = Px(34), Margin = new Padding(Px(18), 0, 0, Px(2)) };
+                    row.Controls.Add(new Label { Text = label, AutoSize = false, Width = Px(80), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
+                    ComboBox c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(240), Location = new Point(Px(80), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
+                    c.Items.AddRange(items);
+                    c.SelectedIndex = Math.Max(0, Math.Min(items.Length - 1, sel));
+                    c.SelectedIndexChanged += (s2, e2) => { set(c.SelectedIndex); SaveSettings(); };
+                    row.Controls.Add(c);
+                    gFix0.Controls.Add(row);
+                    return c;
+                };
+                pick("Method", Sim.PredNames, sim.PredMode, v => { sim.PredMode = v; });
+                pick("Movement", new[] { "Smooth (driving)", "Dodging (chase)" }, sim.Dodge ? 1 : 0, v => { sim.Dodge = v == 1; sim.Reset(); acc = 0; });
+                predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
+                gFix0.Controls.Add(predInfo);
+            }
         }
         side.Controls.Add(gFix0);
 
@@ -871,6 +979,8 @@ class MainForm : Form
                 if (k == "closetotray") { setCloseToTray = on; continue; }
                 if (k == "notify") { setNotify = on; continue; }
                 if (k == "log") { setLog = on; continue; }
+                if (k == "predmode" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(4, iv)); continue; }
+                if (k == "dodge") { sim.Dodge = on; continue; }
                 if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
                 double d;
                 if (Array.IndexOf(SKey, k) >= 0 && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) SetVal(k, d);
@@ -896,6 +1006,8 @@ class MainForm : Form
             lines.Add("closetotray=" + (setCloseToTray ? "1" : "0"));
             lines.Add("notify=" + (setNotify ? "1" : "0"));
             lines.Add("log=" + (setLog ? "1" : "0"));
+            lines.Add("predmode=" + sim.PredMode);
+            lines.Add("dodge=" + (sim.Dodge ? "1" : "0"));
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
@@ -1295,6 +1407,18 @@ class MainForm : Form
         nAvg.Text = Math.Round(na) + " ms"; nP95.Text = "worst 5%: " + Math.Round(n[(int)(n.Count * 0.95)]) + " ms";
         fAvg.Text = Math.Round(fa) + " ms"; fP95.Text = "worst 5%: " + Math.Round(f[(int)(f.Count * 0.95)]) + " ms";
         gain.Text = Math.Round(g * 100) + "%";
+        if (predInfo != null)
+        {
+            if (!sim.Pred) predInfo.Text = "Prediction is off.";
+            else if (sim.Err[0] == 0) predInfo.Text = "Scoring the methods...";
+            else
+            {
+                string[] sn = { "Linear", "Vel+acc", "Damped", "Jerk" };
+                List<string> parts = new List<string>();
+                for (int i = 0; i < 4; i++) parts.Add(sn[i] + " " + sim.Err[i].ToString("0.0", CultureInfo.InvariantCulture) + (i == sim.Chosen ? " ms*" : " ms"));
+                predInfo.Text = (sim.PredMode == 4 ? "Adaptive is using: " + Sim.PredNames[sim.Chosen] + ".  " : "") + "Recent error: " + string.Join(", ", parts.ToArray()) + "  (* = in use)";
+            }
+        }
         jumps.Text = "fixed: " + (sim.Jumps.Count / 10.0).ToString("0.0", CultureInfo.InvariantCulture) + " corrections/s" + (sim.Smooth ? ", smoothed" : ", visible jumps");
         bool any = sim.Sync || sim.Stale || sim.Pred || sim.Red || sim.Smooth;
         headline.Text = any ? "Fixes cut desync from " + Math.Round(na) + " ms to " + Math.Round(fa) + " ms"
