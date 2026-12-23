@@ -68,7 +68,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     .pick select{font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}
     .pinfo{font-size:13px;color:var(--grey);margin:6px 0 0;min-height:1.4em}
     </style>
-    <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"><option value="0">Smooth (driving)</option><option value="1">Dodging (chase)</option><option value="2">Strafing (back and forth)</option></select></label></div>
+    <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"></select></label></div>
     <p class="pinfo" id="pinfo"></p>
     <div class="acts">
       <button id="measure">Measure my connection</button>
@@ -165,9 +165,10 @@ const EX=[
  ['Redundancy','Repeat the last two snapshots in every packet. A single lost packet then changes nothing, so you never need to wait for a resend. Cost: slightly bigger packets.'],
  ['Smooth corrections','When a fresh update disagrees with the prediction, do not snap. Hide the jump and blend it away over about 100 ms. Cost: a few ms of extra error while the blend runs.']];
 const PR={'LAN':{lat:2,jit:1,loss:0},'Home Wi-Fi':{lat:25,jit:10,loss:1},'4G mobile':{lat:70,jit:30,loss:2},'Bad Wi-Fi':{lat:120,jit:70,loss:8},'Satellite':{lat:300,jit:40,loss:3}};
-const PNAMES=['Wave (back-and-forth)','Velocity + acceleration','Damped','Jerk-aware','Adaptive (best of all)'],TAU=150;
-let P={lat:70,jit:30,loss:2,rate:20,off:150,drift:4}, M={sync:true,stale:true,pred:true,red:true,smooth:true}, PM={mode:4,move:0};
-try{const s=JSON.parse(localStorage.getItem('desync-v1')||'null');if(s){Object.assign(P,s.P);Object.assign(M,s.M);if(s.PM){Object.assign(PM,s.PM);if(s.PM.move===undefined&&s.PM.dodge)PM.move=1}}}catch(e){}
+const PNAMES=['Sine wave','Velocity + acceleration','Damped','Jerk-aware','Shape match (any wave)','Adaptive (best of all)'],TAU=150;
+const MOVES=['Smooth (driving)','Dodging (random chase)','Sine wave','Damped sine wave','Triangle wave','Square wave','Rectangular wave','Sawtooth wave','Pulse (dash bursts)','Step (holds a speed)','Complex wave','Arbitrary (staircase)'];
+let P={lat:70,jit:30,loss:2,rate:20,off:150,drift:4}, M={sync:true,stale:true,pred:true,red:true,smooth:true}, PM={mode:5,move:0,v:2};
+try{const s=JSON.parse(localStorage.getItem('desync-v1')||'null');if(s){Object.assign(P,s.P);Object.assign(M,s.M);if(s.PM){Object.assign(PM,s.PM);if(s.PM.move===undefined&&s.PM.dodge)PM.move=1;if(!s.PM.v){if(PM.mode===4)PM.mode=5;PM.v=2}}}}catch(e){}
 const save=()=>{try{localStorage.setItem('desync-v1',JSON.stringify({P,M,PM}))}catch(e){}};
 
 $('presets').innerHTML=Object.keys(PR).map(n=>`<button data-p="${n}" aria-pressed="false">${n}</button>`).join('');
@@ -184,6 +185,7 @@ for(const s of SL)$('s-'+s.k).addEventListener('input',e=>{P[s.k]=+e.target.valu
 for(const f of FX)$('f-'+f.k).addEventListener('change',e=>{M[f.k]=e.target.checked;save()});
 $('presets').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;Object.assign(P,PR[b.dataset.p]);syncUI();save()});
 $('pmode').innerHTML=PNAMES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
+$('pmove').innerHTML=MOVES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
 $('pmode').value=String(PM.mode);$('pmove').value=String(PM.move);
 $('pmode').addEventListener('change',e=>{PM.mode=+e.target.value;save()});
 $('pmove').addEventListener('change',e=>{PM.move=+e.target.value;save();reset()});
@@ -193,20 +195,36 @@ $('all').addEventListener('click',()=>{for(const f of FX)M[f.k]=true;syncUI();sa
 const W=2*Math.PI/6000; // mean angular speed, rad per ms
 const omega=t=>W*(1+0.6*Math.sin(t*0.0013)+0.35*Math.sin(t*0.0037+1));
 let t,th,ev,seq,hist,nextSend,nextPing,nv,fx,samples,hist2,paused=false;
-// prediction: 0 linear, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 adaptive blend of 0-3
-let recv,ageEst,err,chosen,curW,curA,dTarget,dUntil;
+// prediction: 0 sine, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 adaptive blend of 0-4
+const NM=5,ADAPT=5,GD=10;
+let recv,ageEst,err,chosen,curW,curA,dTarget,dUntil,stepLv,stepUntil,shape,lastFit;
 function reset(){
  t=0;th=0;ev=[];seq=0;hist=[];nextSend=0;nextPing=0;
  nv={th:0,ok:false};
  fx={latest:null,prev:null,off:0,pings:[],corr:0,lastTarget:null,disp:0,jumps:[]};
  samples=[];
- recv=[];ageEst=100;err=[0,0,0,0];chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;
+ recv=[];ageEst=100;err=[0,0,0,0,0];chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;stepLv=W;stepUntil=0;shape={ok:false};lastFit=-1e9;
 }
 reset();
-const SP=1000,strafeW=x=>W*(0.4+1.5*Math.sin(2*Math.PI*x/SP)); // strafing: one left-right cycle per second
-const hostW=()=>PM.move===1?curW:PM.move===2?strafeW(t):omega(t);
-const hostA=()=>PM.move===1?curA:PM.move===2?W*1.5*(2*Math.PI/SP)*Math.cos(2*Math.PI*t/SP):(omega(t+1)-omega(t-1))/2;
-function fitWave(s){ // find the rhythm: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
+const hostW=()=>PM.move===0?omega(t):curW;
+const hostA=()=>PM.move===0?(omega(t+1)-omega(t-1))/2:curA;
+function shapeTarget(x){ // the speed each wave shape asks for (one cycle per second unless noted)
+ const ph=(x/1000)%1,S=v=>W*(0.4+1.5*v);
+ switch(PM.move){
+  case 2:return S(Math.sin(2*Math.PI*ph));
+  case 3:{const c=x%3000;return W*(0.4+1.8*Math.sin(2*Math.PI*c/600)*Math.exp(-c/900))} // fades, restarts every 3 s
+  case 4:return S(1-4*Math.abs(ph-0.5));
+  case 5:return S(ph<0.5?1:-1);
+  case 6:return S(ph<0.3?1:-0.6);
+  case 7:return S(2*ph-1);
+  case 8:return W*(ph<0.12?3.2:0.3);
+  case 9:return stepLv;
+  case 10:return W*(0.5+0.9*Math.sin(2*Math.PI*x/1000)+0.5*Math.sin(2*Math.PI*x/370+1)+0.35*Math.sin(2*Math.PI*x/230+2));
+  case 11:return W*(-0.6+0.6*Math.floor(((x/1500)%1)*5)); // 5-step staircase every 1.5 s
+ }
+ return omega(x);
+}
+function fitWave(s){ // sine: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
  const win=recv.filter(r=>r.t<=s.t&&r.t>s.t-2000);s.wave=false;
  if(win.length<6)return;
  const vm=win.reduce((a,r)=>a+r.w,0)/win.length;let num=0,den=0;
@@ -216,11 +234,50 @@ function fitWave(s){ // find the rhythm: average speed, and how fast speed swing
  if(k2<kMin*kMin)return;
  s.vm=vm;s.k2=Math.min(k2,kMax*kMax);s.wave=true;
 }
+const TPL=[['Sine wave',x=>Math.sin(2*Math.PI*x)],['Triangle wave',x=>1-4*Math.abs(x-0.5)],['Square wave',x=>x<0.5?1:-1],['Sawtooth wave',x=>2*x-1],
+ ['Pulse wave',x=>x<0.12?1:0],['Rectangular wave',x=>x<0.3?1:0],['Damped sine wave',x=>Math.sin(2*Math.PI*5*x)*Math.exp(-x*3.3)]];
+const norm=v=>{const m=v.reduce((a,b)=>a+b,0)/v.length,o=v.map(x=>x-m),e=Math.sqrt(o.reduce((a,b)=>a+b*b,0))||1;return o.map(x=>x/e)};
+function classify(d,L){ // compare one cycle with each wave shape, at every shift
+ const N=48,c=norm(Array.from({length:N},(_,i)=>d[d.length-L+Math.floor(i*L/N)]));
+ let best=-1,name='';
+ for(const [nm,f] of TPL){const tp=norm(Array.from({length:N},(_,i)=>f(i/N)));
+  for(let sh=0;sh<N;sh++){let dot=0;for(let i=0;i<N;i++)dot+=c[i]*tp[(i+sh)%N];if(dot>best){best=dot;name=nm}}}
+ return best>=0.85?name:'Complex wave';
+}
+function fitShape(s){ // find the repeating cycle in the last 6 s of speeds, then name its shape
+ shape.ok=false;
+ if(recv.length<8)return;
+ const t1=s.t,t0=Math.max(recv[0].t,t1-6000);if(t1-t0<2000)return;
+ const n=Math.floor((t1-t0)/GD)+1,g=new Float64Array(n);let j=0;
+ for(let i=0;i<n;i++){const x=t0+i*GD;while(j<recv.length-2&&recv[j+1].t<x)j++;
+  const a=recv[j],b=recv[Math.min(j+1,recv.length-1)],f=b.t>a.t?Math.max(0,Math.min(1,(x-a.t)/(b.t-a.t))):0;g[i]=a.w+(b.w-a.w)*f}
+ let mean=0;for(const v of g)mean+=v;mean/=n;
+ const d=g.map(v=>v-mean);let tot=0;for(const v of d)tot+=v*v;
+ if(tot/n<0.0025*W*W)return; // speed barely changes: nothing to match
+ const minL=30,maxL=Math.min(330,n>>1);if(maxL<=minL)return;
+ const r=new Float64Array(maxL+2);
+ for(let L=minL;L<=maxL;L++){let num=0,e1=0,e2=0;for(let i=L;i<n;i++){num+=d[i]*d[i-L];e1+=d[i]*d[i];e2+=d[i-L]*d[i-L]}r[L]=num/Math.sqrt(e1*e2+1e-300)}
+ let dip=0;for(let L=minL;L<=maxL;L++)if(r[L]<0.2){dip=L;break} // a real cycle drops out of step before lining up again
+ if(!dip)return;
+ let best=0;for(let L=dip;L<=maxL;L++)best=Math.max(best,r[L]);
+ if(best<0.7)return;
+ let bl=0;for(let L=dip;L<=maxL;L++)if(r[L]>=best*0.92&&(L===minL||r[L]>=r[L-1])&&(L===maxL||r[L]>=r[L+1])){bl=L;break}
+ if(!bl)return;
+ shape={ok:true,grid:g,t0,P:bl*GD,name:classify(d,bl)};
+}
+function gridV(x){const g=shape.grid,u=(x-shape.t0)/GD,i=Math.floor(u);if(i<0)return g[0];if(i>=g.length-1)return g[g.length-1];return g[i]+(g[i+1]-g[i])*(u-i)}
+function predictShape(s,age){ // replay the speeds from exactly one cycle ago, whatever the wave's shape
+ if(!shape.ok||age<=0)return predict(1,s,null,age);
+ const P=shape.P,start=s.t-P,v0=gridV(start),steps=Math.max(1,Math.ceil(age/5)),h=age/steps;let sum=0;
+ for(let i=0;i<steps;i++)sum+=gridV(start+((i+0.5)*h)%P)*h;
+ return s.th+sum+(s.w-v0)*80*(1-Math.exp(-age/80)); // ease in any difference between now and one cycle ago
+}
 function predict(m,s,p,age){
- if(m===0&&s.wave){ // wave: speed swings around its average like a spring, so predict the next swing
+ if(m===0&&s.wave){ // sine: speed swings around its average like a spring, so predict the next swing
   const k=Math.sqrt(s.k2);
   return s.th+s.vm*age+(s.w-s.vm)*Math.sin(k*age)/k+s.a*(1-Math.cos(k*age))/s.k2;
  }
+ if(m===4)return predictShape(s,age);
  if(m===0)m=1;
  if(m===2)return s.th+s.w*age+s.a*TAU*(age-TAU*(1-Math.exp(-age/TAU)));
  let j=0;if(m===3&&p&&s.t-p.t>0.5)j=(s.a-p.a)/(s.t-p.t);
@@ -229,10 +286,10 @@ function predict(m,s,p,age){
 const before=s=>{const i=recv.indexOf(s);return i>0?recv[i-1]:null};
 function score(s){ // predict from an older update to this one, about as far ahead as we really predict
  let q=null,gap=1e9;
- for(const r of recv){const g=Math.abs(s.t-ageEst-r.t);if(r.t<s.t&&g<gap){gap=g;q=r}}
+ for(let i=recv.length-1;i>=0;i--){const r=recv[i];if(r.t>=s.t)continue;const g=Math.abs(s.t-ageEst-r.t);if(g<gap){gap=g;q=r}if(r.t<s.t-ageEst-200)break}
  if(!q)return;
  const qp=before(q),h=s.t-q.t;
- for(let m=0;m<4;m++){const e=Math.abs(predict(m,q,qp,h)-s.th)/W;err[m]=err[m]===0?e:err[m]*0.95+e*0.05}
+ for(let m=0;m<NM;m++){const e=Math.abs(predict(m,q,qp,h)-s.th)/W;err[m]=err[m]===0?e:err[m]*0.95+e*0.05}
 }
 const clientClock=x=>x+P.off+P.drift*x/1000;
 const delay=()=>{let g=Math.random()+Math.random()+Math.random();g=(g-1.5)/0.5;return Math.max(0.5,P.lat+Math.abs(g)*P.jit)};
@@ -245,8 +302,10 @@ function onFixed(snaps){
   fx.prev=fx.latest;fx.latest=s;
   if(!recv.some(x=>x.seq===s.seq)){
    let k=recv.length;while(k>0&&recv[k-1].seq>s.seq)k--;
-   recv.splice(k,0,s);if(recv.length>120)recv.shift();fitWave(s);
-   if(k===recv.length-1)score(s);
+   recv.splice(k,0,s);
+   while(recv.length>4000||(recv.length&&recv[0].t<recv[recv.length-1].t-6500))recv.shift();
+   fitWave(s);
+   if(recv[recv.length-1]===s){if(t-lastFit>=100){lastFit=t;fitShape(s)}score(s)}
   }
  }
 }
@@ -267,10 +326,18 @@ function ping(){
 }
 function step(h){
  t+=h;
- if(PM.move===1){ // sprint, slow down, or cut back the other way
-  if(t>=dUntil){const r=Math.random();dTarget=r<0.3?-W*(0.6+Math.random()*0.8):W*(0.3+Math.random()*1.9);dUntil=t+250+Math.random()*550}
-  const nw=curW+(dTarget-curW)*(1-Math.exp(-h/60));curA=(nw-curW)/h;curW=nw;th+=curW*h;
- }else th+=(PM.move===2?strafeW(t):omega(t))*h;
+ if(PM.move===0)th+=omega(t)*h;
+ else{
+  let target,tau=25; // speeds can't change instantly, so sharp corners get slightly rounded
+  if(PM.move===1){ // sprint, slow down, or cut back the other way
+   if(t>=dUntil){const r=Math.random();dTarget=r<0.3?-W*(0.6+Math.random()*0.8):W*(0.3+Math.random()*1.9);dUntil=t+250+Math.random()*550}
+   target=dTarget;tau=60;
+  }else{
+   if(PM.move===9&&t>=stepUntil){stepLv=W*[-1,0.2,1,2][Math.floor(Math.random()*4)];stepUntil=t+500+Math.random()*1000}
+   target=shapeTarget(t);
+  }
+  const nw=curW+(target-curW)*(1-Math.exp(-h/tau));curA=(nw-curW)/h;curW=nw;th+=curW*h;
+ }
  while(t>=nextSend){hostSend();nextSend+=1000/P.rate}
  while(t>=nextPing){ping();nextPing+=500}
  while(ev.length&&ev[0].when<=t)ev.shift().fn();
@@ -282,9 +349,9 @@ function fixedTarget(){
  const age=Math.max(-200,Math.min(hostNow-s.t,3000));
  if(age>0)ageEst=ageEst*0.995+age*0.005;
  const b=before(s);
- if(PM.mode!==4||err[0]===0){chosen=PM.mode===4?1:PM.mode;return predict(chosen,s,b,age)}
+ if(PM.mode!==ADAPT||err[0]===0){chosen=PM.mode===ADAPT?1:PM.mode;return predict(chosen,s,b,age)}
  let sum=0,ws=0,best=0; // adaptive: blend every method, weighted by how accurate it has been lately
- for(let i=0;i<4;i++){const w=1/(err[i]*err[i]+0.01);sum+=w*predict(i,s,b,age);ws+=w;if(w>best){best=w;chosen=i}}
+ for(let i=0;i<NM;i++){const w=1/(err[i]*err[i]+0.01);sum+=w*predict(i,s,b,age);ws+=w;if(w>best){best=w;chosen=i}}
  return sum/ws;
 }
 function frame(dt){
@@ -307,7 +374,6 @@ function frame(dt){
  }
  while(fx.jumps.length&&fx.jumps[0]<t-10000)fx.jumps.shift();
 }
-
 /* ---------- drawing ---------- */
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function fit(c){const r=c.getBoundingClientRect(),d=devicePixelRatio||1;if(c.width!==Math.round(r.width*d)||c.height!==Math.round(r.height*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d)}const x=c.getContext('2d');x.setTransform(d,0,0,d,0,0);return [x,r.width,r.height]}
@@ -353,9 +419,9 @@ function stats(){
  $('nAvg').textContent=Math.round(n.avg)+' ms';$('nP95').textContent='worst 5%: '+Math.round(n.p95)+' ms';
  $('fAvg').textContent=Math.round(f.avg)+' ms';$('fP95').textContent='worst 5%: '+Math.round(f.p95)+' ms';
  $('gain').textContent=Math.round(g*100)+'%';
- const sn=['Wave','Vel+acc','Damped','Jerk'];
+ const sn=['Sine','Vel+acc','Damped','Jerk','Shape'];
  $('pinfo').textContent=!M.pred?'Prediction is off.':err[0]===0?'Scoring the methods...':
-  (PM.mode===4?'Adaptive leans on: '+PNAMES[chosen]+'. ':'')+'Recent error: '+sn.map((n,i)=>n+' '+err[i].toFixed(1)+(i===chosen?' ms*':' ms')).join(', ')+' (* = most weight)';
+  (shape.ok?'Shape match sees: '+shape.name+', '+(shape.P/1000).toFixed(2)+' s cycle. ':'Shape match: no repeating cycle. ')+(PM.mode===ADAPT?'Adaptive leans on: '+PNAMES[chosen]+'. ':'')+'Recent error: '+sn.map((n,i)=>n+' '+err[i].toFixed(1)+(i===chosen?' ms*':' ms')).join(', ')+' (* = most weight)';
  $('jumps').textContent='fixed client: '+(fx.jumps.length/10).toFixed(1)+' corrections/s'+(M.smooth?', smoothed':', visible as jumps');
  const on=FX.filter(f=>M[f.k]).length;
  $('headline').textContent=on===0?'No fixes on: both clients lag by the full network trip':

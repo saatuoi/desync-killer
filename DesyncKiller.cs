@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -33,14 +33,23 @@ class Sim
     public bool Sync = true, Stale = true, Pred = true, Red = true, Smooth = true;
     public const double W = 2 * Math.PI / 6000; // mean angular speed, rad per ms
 
-    // prediction: 0 wave, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 adaptive (blend of 0-3)
-    public int PredMode = 4;
-    public int Move;                             // 0 smooth, 1 dodging (random), 2 strafing (steady back-and-forth)
-    public bool Dodge { get { return Move == 1; } }
-    public static readonly string[] PredNames = { "Wave (back-and-forth)", "Velocity + acceleration", "Damped", "Jerk-aware", "Adaptive (best of all)" };
-    public readonly double[] Err = new double[4]; // recent error of each method, ms of motion
+    // prediction methods: 0 sine wave, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 adaptive (blend of 0-4)
+    public const int NM = 5, ADAPTIVE = 5;
+    public int PredMode = ADAPTIVE;
+    public static readonly string[] PredNames = { "Sine wave", "Velocity + acceleration", "Damped", "Jerk-aware", "Shape match (any wave)", "Adaptive (best of all)" };
+    public static readonly string[] ShortNames = { "Sine", "Vel+acc", "Damped", "Jerk", "Shape" };
+    public readonly double[] Err = new double[NM]; // recent error of each method, ms of motion
     public int Chosen = 1;
-    const double TauD = 150;                     // how fast "Damped" lets acceleration fade, ms
+    const double TauD = 150;                       // how fast "Damped" lets acceleration fade, ms
+
+    // movement: the player's speed follows one of these shapes
+    public int Move;
+    public static readonly string[] MoveNames = { "Smooth (driving)", "Dodging (random chase)", "Sine wave", "Damped sine wave", "Triangle wave",
+        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)" };
+
+    // what "Shape match" found in the latest movement
+    public bool ShapeOK; public double ShapeP, ShapeCorr; public string ShapeName = "";
+    double[] grid; double gridT0, lastFit; const double GD = 10; // speed history, one value per 10 ms
 
     readonly Random rng = new Random();
     public double T, Th;
@@ -49,7 +58,7 @@ class Sim
     public Snap Latest; double fxOff; List<PingS> pings; double corr; double? lastTarget;
     public double Disp; public List<double> Jumps; public List<Sample> Samples;
     List<Snap> recv; double ageEst;
-    double curW, curA, dodgeTarget, dodgeUntil;
+    double curW, curA, dodgeTarget, dodgeUntil, stepLevel, stepUntil;
 
     public Sim() { Reset(); }
 
@@ -58,15 +67,35 @@ class Sim
         T = 0; Th = 0; ev = new List<Ev>(); seq = 0; hist = new List<Snap>(); nextSend = 0; nextPing = 0;
         NvTh = 0; NvOk = false; Latest = null; fxOff = 0; pings = new List<PingS>(); corr = 0; lastTarget = null;
         Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
-        recv = new List<Snap>(); ageEst = 100; for (int i = 0; i < 4; i++) Err[i] = 0;
-        curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0;
+        recv = new List<Snap>(); ageEst = 100; for (int i = 0; i < NM; i++) Err[i] = 0;
+        curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0; stepLevel = W; stepUntil = 0;
+        ShapeOK = false; ShapeName = ""; grid = null; lastFit = -1e9;
     }
 
     public static double Omega(double t) { return W * (1 + 0.6 * Math.Sin(t * 0.0013) + 0.35 * Math.Sin(t * 0.0037 + 1)); }
-    const double StrafeP = 1000; // one left-right cycle per second
-    static double StrafeW(double t) { return W * (0.4 + 1.5 * Math.Sin(2 * Math.PI * t / StrafeP)); }
-    public double HostW() { return Move == 1 ? curW : Move == 2 ? StrafeW(T) : Omega(T); }
-    double HostA() { return Move == 1 ? curA : Move == 2 ? W * 1.5 * (2 * Math.PI / StrafeP) * Math.Cos(2 * Math.PI * T / StrafeP) : (Omega(T + 1) - Omega(T - 1)) / 2; }
+    public double HostW() { return Move == 0 ? Omega(T) : curW; }
+    double HostA() { return Move == 0 ? (Omega(T + 1) - Omega(T - 1)) / 2 : curA; }
+
+    // the speed each wave shape asks for at time t (one cycle per second unless noted)
+    double ShapeTarget(double t)
+    {
+        double ph = (t / 1000) % 1;
+        switch (Move)
+        {
+            case 2: return W * (0.4 + 1.5 * Math.Sin(2 * Math.PI * ph));
+            case 3: { double c = t % 3000; return W * (0.4 + 1.8 * Math.Sin(2 * Math.PI * c / 600) * Math.Exp(-c / 900)); } // fades, restarts every 3 s
+            case 4: return W * (0.4 + 1.5 * (1 - 4 * Math.Abs(ph - 0.5)));
+            case 5: return W * (0.4 + 1.5 * (ph < 0.5 ? 1 : -1));
+            case 6: return W * (0.4 + 1.5 * (ph < 0.3 ? 1 : -0.6));
+            case 7: return W * (0.4 + 1.5 * (2 * ph - 1));
+            case 8: return W * (ph < 0.12 ? 3.2 : 0.3);
+            case 9: return stepLevel;
+            case 10: return W * (0.5 + 0.9 * Math.Sin(2 * Math.PI * t / 1000) + 0.5 * Math.Sin(2 * Math.PI * t / 370 + 1) + 0.35 * Math.Sin(2 * Math.PI * t / 230 + 2));
+            case 11: return W * (-0.6 + 0.6 * Math.Floor(((t / 1500) % 1) * 5)); // 5-step staircase every 1.5 s
+            default: return Omega(t);
+        }
+    }
+
     double Clock(double x) { return x + Off + Drift * x / 1000; }
     public double Delay()
     {
@@ -82,12 +111,12 @@ class Sim
         ev.Insert(i, new Ev { When = when, Fn = fn });
     }
 
-    // where snapshot s says the marker will be, age ms later; p is the snapshot before s (for jerk)
-    public static double Predict(int m, Snap s, Snap p, double age)
+    // where snapshot s says the marker will be, age ms later; p is the snapshot before s
+    public double Predict(int m, Snap s, Snap p, double age)
     {
         switch (m)
         {
-            case 0: // wave: speed swings around its average like a spring, so predict the next swing
+            case 0: // sine: speed swings around its average like a spring, so predict the next swing
                 if (!s.Wave) goto default;
                 double k = Math.Sqrt(s.K2);
                 return s.Th + s.Vm * age + (s.W - s.Vm) * Math.Sin(k * age) / k + s.A * (1 - Math.Cos(k * age)) / s.K2;
@@ -96,11 +125,123 @@ class Sim
                 double j = 0;
                 if (p != null && s.T - p.T > 0.5) j = (s.A - p.A) / (s.T - p.T);
                 return s.Th + s.W * age + 0.5 * s.A * age * age + j * age * age * age / 6;
+            case 4: return PredictShape(s, age);
             default: return s.Th + s.W * age + 0.5 * s.A * age * age;
         }
     }
 
-    // find the rhythm of recent movement: average speed, and how fast speed swings around it
+    // shape match: replay the speeds from exactly one cycle ago, whatever the wave's shape
+    double PredictShape(Snap s, double age)
+    {
+        if (!ShapeOK || grid == null || age <= 0) return Predict(1, s, null, age);
+        double P = ShapeP, start = s.T - P, v0 = GridV(start);
+        int steps = Math.Max(1, (int)Math.Ceiling(age / 5));
+        double h = age / steps, sum = 0;
+        for (int i = 0; i < steps; i++) sum += GridV(start + ((i + 0.5) * h) % P) * h;
+        const double tc = 80; // ease in any difference between the speed now and the speed one cycle ago
+        sum += (s.W - v0) * tc * (1 - Math.Exp(-age / tc));
+        return s.Th + sum;
+    }
+
+    double GridV(double t)
+    {
+        double x = (t - gridT0) / GD; int i = (int)Math.Floor(x);
+        if (i < 0) return grid[0];
+        if (i >= grid.Length - 1) return grid[grid.Length - 1];
+        return grid[i] + (grid[i + 1] - grid[i]) * (x - i);
+    }
+
+    // find the repeating cycle in the last 6 s of speeds (autocorrelation), then name its shape
+    void FitShape(Snap s)
+    {
+        ShapeOK = false;
+        if (recv.Count < 8) return;
+        double t1 = s.T, t0 = Math.Max(recv[0].T, t1 - 6000);
+        if (t1 - t0 < 2000) return;
+        int n = (int)((t1 - t0) / GD) + 1, j = 0;
+        double[] g = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            double t = t0 + i * GD;
+            while (j < recv.Count - 2 && recv[j + 1].T < t) j++;
+            Snap a = recv[j], b = recv[Math.Min(j + 1, recv.Count - 1)];
+            double f = b.T > a.T ? Math.Max(0, Math.Min(1, (t - a.T) / (b.T - a.T))) : 0;
+            g[i] = a.W + (b.W - a.W) * f;
+        }
+        double mean = 0; foreach (double v in g) mean += v; mean /= n;
+        double[] d = new double[n]; double tot = 0;
+        for (int i = 0; i < n; i++) { d[i] = g[i] - mean; tot += d[i] * d[i]; }
+        if (tot / n < 0.0025 * W * W) return; // speed barely changes: nothing to match
+        int minL = 30, maxL = Math.Min(330, n / 2); // cycles from 0.3 s to 3.3 s
+        if (maxL <= minL) return;
+        double[] r = new double[maxL + 2]; double best = 0;
+        for (int L = minL; L <= maxL; L++)
+        {
+            double num = 0, e1 = 0, e2 = 0;
+            for (int i = L; i < n; i++) { num += d[i] * d[i - L]; e1 += d[i] * d[i]; e2 += d[i - L] * d[i - L]; }
+            r[L] = num / Math.Sqrt(e1 * e2 + 1e-300);
+            if (r[L] > best) best = r[L];
+        }
+        // a real cycle first drops out of step (half a cycle later) before it lines up again
+        int dip = 0;
+        for (int L = minL; L <= maxL; L++) if (r[L] < 0.2) { dip = L; break; }
+        if (dip == 0) return;
+        best = 0;
+        for (int L = dip; L <= maxL; L++) if (r[L] > best) best = r[L];
+        if (best < 0.7) return;
+        int bestL = 0; // the shortest cycle that matches almost as well, so we don't lock onto 2 cycles
+        for (int L = dip; L <= maxL; L++)
+            if (r[L] >= best * 0.92 && (L == minL || r[L] >= r[L - 1]) && (L == maxL || r[L] >= r[L + 1])) { bestL = L; break; }
+        if (bestL == 0) return;
+        grid = g; gridT0 = t0; ShapeP = bestL * GD; ShapeCorr = r[bestL]; ShapeOK = true;
+        ShapeName = Classify(d, bestL);
+    }
+
+    static readonly string[] TplNames = { "Sine wave", "Triangle wave", "Square wave", "Sawtooth wave", "Pulse wave", "Rectangular wave", "Damped sine wave" };
+    static double Tpl(int k, double x)
+    {
+        switch (k)
+        {
+            case 0: return Math.Sin(2 * Math.PI * x);
+            case 1: return 1 - 4 * Math.Abs(x - 0.5);
+            case 2: return x < 0.5 ? 1 : -1;
+            case 3: return 2 * x - 1;
+            case 4: return x < 0.12 ? 1 : 0;
+            case 5: return x < 0.3 ? 1 : 0;
+            default: return Math.Sin(2 * Math.PI * 5 * x) * Math.Exp(-x * 3.3);
+        }
+    }
+    static double[] Norm(double[] v)
+    {
+        double m = 0; foreach (double x in v) m += x; m /= v.Length;
+        double e = 0; double[] o = new double[v.Length];
+        for (int i = 0; i < v.Length; i++) { o[i] = v[i] - m; e += o[i] * o[i]; }
+        e = Math.Sqrt(e) + 1e-300; for (int i = 0; i < v.Length; i++) o[i] /= e;
+        return o;
+    }
+    static string Classify(double[] d, int L)
+    {
+        const int N = 48;
+        double[] c = new double[N];
+        for (int i = 0; i < N; i++) c[i] = d[d.Length - L + (int)((double)i * L / N)];
+        c = Norm(c);
+        double best = -1; int bk = 0;
+        for (int k = 0; k < TplNames.Length; k++)
+        {
+            double[] t = new double[N];
+            for (int i = 0; i < N; i++) t[i] = Tpl(k, (double)i / N);
+            t = Norm(t);
+            for (int sh = 0; sh < N; sh++)
+            {
+                double dot = 0;
+                for (int i = 0; i < N; i++) dot += c[i] * t[(i + sh) % N];
+                if (dot > best) { best = dot; bk = k; }
+            }
+        }
+        return best >= 0.85 ? TplNames[bk] : "Complex wave";
+    }
+
+    // sine fit: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
     void FitWave(Snap s)
     {
         double vm = 0; int n = 0;
@@ -108,7 +249,6 @@ class Sim
         s.Wave = false;
         if (n < 6) return;
         vm /= n;
-        // in a wave, the change in acceleration pulls speed back toward its average: jerk = -k^2 * (speed - average)
         double num = 0, den = 0; Snap prev = null;
         foreach (Snap r in recv)
         {
@@ -124,7 +264,7 @@ class Sim
         }
         if (den <= 1e-12) return;
         double k2 = -num / den;
-        const double kMin = 2 * Math.PI / 20000, kMax = 2 * Math.PI / 400; // swings between 0.4 s and 20 s
+        const double kMin = 2 * Math.PI / 20000, kMax = 2 * Math.PI / 400;
         if (k2 < kMin * kMin) return;
         s.Vm = vm; s.K2 = Math.Min(k2, kMax * kMax); s.Wave = true;
     }
@@ -135,19 +275,22 @@ class Sim
         return i > 0 ? recv[i - 1] : null;
     }
 
-    // score every method: predict from an older snapshot to the newest one, about as far ahead as we really predict
+    // score every method: predict from an older update to the newest one, about as far ahead as we really predict
     void Score(Snap s)
     {
         Snap q = null; double bestGap = double.MaxValue;
-        foreach (Snap r in recv)
+        for (int i = recv.Count - 1; i >= 0; i--)
         {
+            Snap r = recv[i];
+            if (r.T >= s.T) continue;
             double gap = Math.Abs(s.T - ageEst - r.T);
-            if (r.T < s.T && gap < bestGap) { bestGap = gap; q = r; }
+            if (gap < bestGap) { bestGap = gap; q = r; }
+            if (r.T < s.T - ageEst - 200) break;
         }
-        if (q == null || q == s) return;
+        if (q == null) return;
         Snap qp = Before(q);
         double h = s.T - q.T;
-        for (int m = 0; m < 4; m++)
+        for (int m = 0; m < NM; m++)
         {
             double e = Math.Abs(Predict(m, q, qp, h) - s.Th) / W;
             Err[m] = Err[m] == 0 ? e : Err[m] * 0.95 + e * 0.05;
@@ -167,9 +310,13 @@ class Sim
                 int k = recv.Count;
                 while (k > 0 && recv[k - 1].Seq > s.Seq) k--;
                 recv.Insert(k, s);
-                if (recv.Count > 120) recv.RemoveAt(0);
+                while (recv.Count > 4000 || (recv.Count > 0 && recv[0].T < recv[recv.Count - 1].T - 6500)) recv.RemoveAt(0);
                 FitWave(s);
-                if (k == recv.Count - 1) Score(s);
+                if (recv.IndexOf(s) == recv.Count - 1)
+                {
+                    if (T - lastFit >= 100) { lastFit = T; FitShape(s); }
+                    Score(s);
+                }
             }
         }
     }
@@ -207,20 +354,34 @@ class Sim
     public void Step(double h)
     {
         T += h;
-        if (Dodge)
+        if (Move == 0) Th += Omega(T) * h;
+        else
         {
-            if (T >= dodgeUntil) // new move: sprint, slow down, or cut back the other way
+            double target, tau = 25; // speeds can't change instantly, so sharp corners get slightly rounded
+            if (Move == 1)
             {
-                double r = rng.NextDouble();
-                dodgeTarget = r < 0.3 ? -W * (0.6 + rng.NextDouble() * 0.8) : W * (0.3 + rng.NextDouble() * 1.9);
-                dodgeUntil = T + 250 + rng.NextDouble() * 550;
+                if (T >= dodgeUntil) // new move: sprint, slow down, or cut back the other way
+                {
+                    double r = rng.NextDouble();
+                    dodgeTarget = r < 0.3 ? -W * (0.6 + rng.NextDouble() * 0.8) : W * (0.3 + rng.NextDouble() * 1.9);
+                    dodgeUntil = T + 250 + rng.NextDouble() * 550;
+                }
+                target = dodgeTarget; tau = 60;
             }
-            double k = 1 - Math.Exp(-h / 60);
-            double nw = curW + (dodgeTarget - curW) * k;
+            else
+            {
+                if (Move == 9 && T >= stepUntil)
+                {
+                    double[] lv = { -1, 0.2, 1, 2 };
+                    stepLevel = W * lv[rng.Next(lv.Length)];
+                    stepUntil = T + 500 + rng.NextDouble() * 1000;
+                }
+                target = ShapeTarget(T);
+            }
+            double nw = curW + (target - curW) * (1 - Math.Exp(-h / tau));
             curA = (nw - curW) / h; curW = nw;
             Th += curW * h;
         }
-        else Th += (Move == 2 ? StrafeW(T) : Omega(T)) * h;
         while (T >= nextSend) { HostSend(); nextSend += 1000 / Rate; }
         while (T >= nextPing) { DoPing(); nextPing += 500; }
         while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
@@ -235,10 +396,10 @@ class Sim
         double age = Math.Max(-200, Math.Min(hostNow - s.T, 3000));
         if (age > 0) ageEst = ageEst * 0.995 + age * 0.005;
         Snap b = Before(s);
-        if (PredMode != 4 || Err[0] == 0) { Chosen = PredMode == 4 ? 1 : PredMode; return Predict(Chosen, s, b, age); }
+        if (PredMode != ADAPTIVE || Err[0] == 0) { Chosen = PredMode == ADAPTIVE ? 1 : PredMode; return Predict(Chosen, s, b, age); }
         // adaptive: blend all methods, each weighted by how accurate it has been lately
         double sum = 0, wsum = 0, best = 0; int bi = 1;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < NM; i++)
         {
             double w = 1 / (Err[i] * Err[i] + 0.01);
             sum += w * Predict(i, s, b, age); wsum += w;
@@ -548,7 +709,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "1.6";
+    const string AppVersion = "1.7";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -818,7 +979,7 @@ class MainForm : Form
                     return c;
                 };
                 pick("Method", Sim.PredNames, sim.PredMode, v => { sim.PredMode = v; });
-                pick("Movement", new[] { "Smooth (driving)", "Dodging (chase)", "Strafing (back and forth)" }, sim.Move, v => { sim.Move = v; sim.Reset(); acc = 0; });
+                pick("Movement", Sim.MoveNames, sim.Move, v => { sim.Move = v; sim.Reset(); acc = 0; });
                 predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
                 gFix0.Controls.Add(predInfo);
             }
@@ -1015,9 +1176,10 @@ class MainForm : Form
                 if (k == "closetotray") { setCloseToTray = on; continue; }
                 if (k == "notify") { setNotify = on; continue; }
                 if (k == "log") { setLog = on; continue; }
-                if (k == "predmode" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(4, iv)); continue; }
+                if (k == "predmode" && int.TryParse(v, out iv)) { sim.PredMode = iv == 4 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(3, iv)); continue; } // older versions
+                if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
-                if (k == "move" && int.TryParse(v, out iv)) { sim.Move = Math.Max(0, Math.Min(2, iv)); continue; }
+                if (k == "move" && int.TryParse(v, out iv)) { sim.Move = Math.Max(0, Math.Min(Sim.MoveNames.Length - 1, iv)); continue; }
                 if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
                 double d;
                 if (Array.IndexOf(SKey, k) >= 0 && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) SetVal(k, d);
@@ -1043,7 +1205,7 @@ class MainForm : Form
             lines.Add("closetotray=" + (setCloseToTray ? "1" : "0"));
             lines.Add("notify=" + (setNotify ? "1" : "0"));
             lines.Add("log=" + (setLog ? "1" : "0"));
-            lines.Add("predmode=" + sim.PredMode);
+            lines.Add("pred=" + sim.PredMode);
             lines.Add("move=" + sim.Move);
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
@@ -1450,10 +1612,11 @@ class MainForm : Form
             else if (sim.Err[0] == 0) predInfo.Text = "Scoring the methods...";
             else
             {
-                string[] sn = { "Wave", "Vel+acc", "Damped", "Jerk" };
+                string[] sn = Sim.ShortNames;
                 List<string> parts = new List<string>();
-                for (int i = 0; i < 4; i++) parts.Add(sn[i] + " " + sim.Err[i].ToString("0.0", CultureInfo.InvariantCulture) + (i == sim.Chosen ? " ms*" : " ms"));
-                predInfo.Text = (sim.PredMode == 4 ? "Adaptive is using: " + Sim.PredNames[sim.Chosen] + ".  " : "") + "Recent error: " + string.Join(", ", parts.ToArray()) + "  (* = in use)";
+                for (int i = 0; i < Sim.NM; i++) parts.Add(sn[i] + " " + sim.Err[i].ToString("0.0", CultureInfo.InvariantCulture) + (i == sim.Chosen ? " ms*" : " ms"));
+                predInfo.Text = (sim.ShapeOK ? "Shape match sees: " + sim.ShapeName + ", " + (sim.ShapeP / 1000).ToString("0.0#", CultureInfo.InvariantCulture) + " s cycle.\r\n" : "Shape match: no repeating cycle found.\r\n")
+                    + (sim.PredMode == Sim.ADAPTIVE ? "Adaptive leans on: " + Sim.PredNames[sim.Chosen] + ".\r\n" : "") + "Recent error: " + string.Join(", ", parts.ToArray()) + "  (* = in use)";
             }
         }
         jumps.Text = "fixed: " + (sim.Jumps.Count / 10.0).ToString("0.0", CultureInfo.InvariantCulture) + " corrections/s" + (sim.Smooth ? ", smoothed" : ", visible jumps");
