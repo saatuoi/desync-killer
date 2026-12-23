@@ -68,7 +68,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     .pick select{font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}
     .pinfo{font-size:13px;color:var(--grey);margin:6px 0 0;min-height:1.4em}
     </style>
-    <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"></select></label><label>Saatuoi wave changes shape every <select id="pseg"></select></label></div>
+    <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"></select></label><label>Saatuoi wave changes shape every <select id="pseg"></select></label><label>Flip <select id="pflip"></select></label></div>
     <p class="pinfo" id="pinfo"></p>
     <div class="acts">
       <button id="measure">Measure my connection</button>
@@ -167,6 +167,8 @@ const EX=[
 const PR={'LAN':{lat:2,jit:1,loss:0},'Home Wi-Fi':{lat:25,jit:10,loss:1},'4G mobile':{lat:70,jit:30,loss:2},'Bad Wi-Fi':{lat:120,jit:70,loss:8},'Satellite':{lat:300,jit:40,loss:3}};
 const PNAMES=['Sine wave','Velocity + acceleration','Damped','Jerk-aware','Shape match (any wave)','Average speed (last 100 ms)','Adaptive (best of all)'],TAU=150;
 const MOVES=['Smooth (driving)','Dodging (random chase)','Sine wave','Damped sine wave','Triangle wave','Square wave','Rectangular wave','Sawtooth wave','Pulse (dash bursts)','Step (holds a speed)','Complex wave','Arbitrary (staircase)','Saatuoi wave'];
+const FLIPS=[['Normal',0],['Upside down',0],['Flip every 10 ms',10],['Flip every 50 ms',50],['Flip every 250 ms',250],['Flip every 1 s',1000],['Flip every 3 s',3000]];
+const flipped=x=>PM.flip===1||(PM.flip>=2&&Math.floor(x/FLIPS[PM.flip][1])%2===1);
 const SEGSPEEDS=[['1-10 ms (random)',1,10],['10-50 ms (random)',10,50],['50-200 ms (random)',50,200],['200-1000 ms (random)',200,1000]];
 let P={lat:70,jit:30,loss:2,rate:20,off:150,drift:4}, M={sync:true,stale:true,pred:true,red:true,smooth:true}, PM={mode:6,move:0,seg:0,v:3};
 try{const s=JSON.parse(localStorage.getItem('desync-v1')||'null');if(s){Object.assign(P,s.P);Object.assign(M,s.M);if(s.PM){Object.assign(PM,s.PM);if(s.PM.move===undefined&&s.PM.dodge)PM.move=1;if(!s.PM.v){if(PM.mode===4)PM.mode=5;PM.v=2}if(PM.v===2){if(PM.mode===5)PM.mode=6;PM.v=3}}}}catch(e){}
@@ -188,6 +190,8 @@ $('presets').addEventListener('click',e=>{const b=e.target.closest('button');if(
 $('pmode').innerHTML=PNAMES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
 $('pmove').innerHTML=MOVES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
 $('pseg').innerHTML=SEGSPEEDS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pseg').value=String(PM.seg||0);
+$('pflip').innerHTML=FLIPS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pflip').value=String(PM.flip||0);
+$('pflip').addEventListener('change',e=>{PM.flip=+e.target.value;save()});
 $('pseg').addEventListener('change',e=>{PM.seg=+e.target.value;save();reset()});
 $('pmode').value=String(PM.mode);$('pmove').value=String(PM.move);
 $('pmode').addEventListener('change',e=>{PM.mode=+e.target.value;save()});
@@ -246,7 +250,8 @@ function stepCustom(h){ // shapes can last just 1 ms, so move in 0.25 ms steps
   const tt=t-h+done+sub;
   if(segLen<=0){segStart=tt-sub;segLen=newSegLen()}
   while(tt>=segStart+segLen){segStart+=segLen;segIdx=(segIdx+1)%6;segLen=newSegLen()}
-  const target=W*(0.4+1.5*(2*segShape(segIdx,(tt-segStart)/segLen)-1));
+  let v=segShape(segIdx,(tt-segStart)/segLen);if(flipped(tt))v=1-v; // upside down: peaks become dips
+  const target=W*(0.4+1.5*(2*v-1));
   curW+=(target-curW)*(1-Math.exp(-sub/0.3));th+=curW*sub;
  }
  curA=(curW-w0)/h;

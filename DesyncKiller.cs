@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.8.0.0")]
+[assembly: AssemblyVersion("1.9.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -66,6 +66,11 @@ class Sim
     public static readonly string[] SegSpeeds = { "1-10 ms (random)", "10-50 ms (random)", "50-200 ms (random)", "200-1000 ms (random)" };
     static readonly double[,] SegRange = { { 1, 10 }, { 10, 50 }, { 50, 200 }, { 200, 1000 } };
     public int SegSpeed;                // index into SegRange
+    // flip: 0 normal, 1 upside down, 2+ flip back and forth every FlipEvery[i] ms
+    public static readonly string[] FlipNames = { "Normal", "Upside down", "Flip every 10 ms", "Flip every 50 ms", "Flip every 250 ms", "Flip every 1 s", "Flip every 3 s" };
+    static readonly double[] FlipEvery = { 0, 0, 10, 50, 250, 1000, 3000 };
+    public int Flip;
+    public bool Flipped(double t) { return Flip == 1 || (Flip >= 2 && ((long)Math.Floor(t / FlipEvery[Flip])) % 2 == 1); }
     public int SegIdx; double segStart, segLen;
 
     public Sim() { Reset(); }
@@ -136,6 +141,7 @@ class Sim
             if (segLen <= 0) { segStart = tt - sub; segLen = NewSegLen(); }
             while (tt >= segStart + segLen) { segStart += segLen; SegIdx = (SegIdx + 1) % 6; segLen = NewSegLen(); }
             double v = SegShape(SegIdx, (tt - segStart) / segLen);
+            if (Flipped(tt)) v = 1 - v; // upside down: peaks become dips
             double target = W * (0.4 + 1.5 * (2 * v - 1));
             curW += (target - curW) * (1 - Math.Exp(-sub / 0.3));
             Th += curW * sub;
@@ -766,7 +772,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "1.8";
+    const string AppVersion = "1.9";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1038,6 +1044,7 @@ class MainForm : Form
                 pick("Method", Sim.PredNames, sim.PredMode, v => { sim.PredMode = v; });
                 pick("Movement", Sim.MoveNames, sim.Move, v => { sim.Move = v; sim.Reset(); acc = 0; });
                 pick("Saatuoi wave", Sim.SegSpeeds, sim.SegSpeed, v => { sim.SegSpeed = v; sim.Reset(); acc = 0; });
+                pick("Flip", Sim.FlipNames, sim.Flip, v => { sim.Flip = v; });
                 predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
                 gFix0.Controls.Add(predInfo);
             }
@@ -1238,6 +1245,7 @@ class MainForm : Form
                 if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = iv == 5 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(4, iv)); continue; } // version 1.7
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
+                if (k == "segflip" && int.TryParse(v, out iv)) { sim.Flip = Math.Max(0, Math.Min(Sim.FlipNames.Length - 1, iv)); continue; }
                 if (k == "segspeed" && int.TryParse(v, out iv)) { sim.SegSpeed = Math.Max(0, Math.Min(3, iv)); continue; }
                 if (k == "move" && int.TryParse(v, out iv)) { sim.Move = Math.Max(0, Math.Min(Sim.MoveNames.Length - 1, iv)); continue; }
                 if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
@@ -1268,6 +1276,7 @@ class MainForm : Form
             lines.Add("pred3=" + sim.PredMode);
             lines.Add("move=" + sim.Move);
             lines.Add("segspeed=" + sim.SegSpeed);
+            lines.Add("segflip=" + sim.Flip);
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
