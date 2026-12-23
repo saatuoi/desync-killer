@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.7.0.0")]
+[assembly: AssemblyVersion("1.8.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -33,11 +33,11 @@ class Sim
     public bool Sync = true, Stale = true, Pred = true, Red = true, Smooth = true;
     public const double W = 2 * Math.PI / 6000; // mean angular speed, rad per ms
 
-    // prediction methods: 0 sine wave, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 adaptive (blend of 0-4)
-    public const int NM = 5, ADAPTIVE = 5;
+    // prediction methods: 0 sine wave, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 average speed, 6 adaptive (blend of 0-5)
+    public const int NM = 6, ADAPTIVE = 6;
     public int PredMode = ADAPTIVE;
-    public static readonly string[] PredNames = { "Sine wave", "Velocity + acceleration", "Damped", "Jerk-aware", "Shape match (any wave)", "Adaptive (best of all)" };
-    public static readonly string[] ShortNames = { "Sine", "Vel+acc", "Damped", "Jerk", "Shape" };
+    public static readonly string[] PredNames = { "Sine wave", "Velocity + acceleration", "Damped", "Jerk-aware", "Shape match (any wave)", "Average speed (last 100 ms)", "Adaptive (best of all)" };
+    public static readonly string[] ShortNames = { "Sine", "Vel+acc", "Damped", "Jerk", "Shape", "Average" };
     public readonly double[] Err = new double[NM]; // recent error of each method, ms of motion
     public int Chosen = 1;
     const double TauD = 150;                       // how fast "Damped" lets acceleration fade, ms
@@ -45,7 +45,7 @@ class Sim
     // movement: the player's speed follows one of these shapes
     public int Move;
     public static readonly string[] MoveNames = { "Smooth (driving)", "Dodging (random chase)", "Sine wave", "Damped sine wave", "Triangle wave",
-        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)" };
+        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave" };
 
     // what "Shape match" found in the latest movement
     public bool ShapeOK; public double ShapeP, ShapeCorr; public string ShapeName = "";
@@ -60,6 +60,14 @@ class Sim
     List<Snap> recv; double ageEst;
     double curW, curA, dodgeTarget, dodgeUntil, stepLevel, stepUntil;
 
+    // Saatuoi wave: triangle, square, sawtooth, synth, complex, chainsaw in a loop; each shape lasts a random SegMin-SegMax ms
+    public const int CUSTOM = 12;
+    public static readonly string[] SegNames = { "Triangle", "Square", "Sawtooth", "Synth", "Complex", "Chainsaw" };
+    public static readonly string[] SegSpeeds = { "1-10 ms (random)", "10-50 ms (random)", "50-200 ms (random)", "200-1000 ms (random)" };
+    static readonly double[,] SegRange = { { 1, 10 }, { 10, 50 }, { 50, 200 }, { 200, 1000 } };
+    public int SegSpeed;                // index into SegRange
+    public int SegIdx; double segStart, segLen;
+
     public Sim() { Reset(); }
 
     public void Reset()
@@ -69,6 +77,7 @@ class Sim
         Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
         recv = new List<Snap>(); ageEst = 100; for (int i = 0; i < NM; i++) Err[i] = 0;
         curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0; stepLevel = W; stepUntil = 0;
+        SegIdx = 0; segStart = 0; segLen = 0;
         ShapeOK = false; ShapeName = ""; grid = null; lastFit = -1e9;
     }
 
@@ -95,6 +104,45 @@ class Sim
             default: return Omega(t);
         }
     }
+
+    // height (0 = bottom, 1 = top) of each shape across its own length x = 0..1, as drawn
+    public static double SegShape(int k, double x)
+    {
+        switch (k)
+        {
+            case 0: return 1 - Math.Abs(2 * x - 1);                                      // triangle: up, then down
+            case 1: return 1;                                                            // square: jump up, hold, drop
+            case 2: return 0.1 + 0.5 * (x < 0.45 ? x / 0.45 : (1 - x) / 0.55);            // sawtooth: slow rise, slow fall
+            case 3: return 0.85 * Math.Sqrt(Math.Max(0, 1 - (2 * x - 1) * (2 * x - 1)));  // synth: round arch
+            case 4:                                                                      // complex: three sharp spikes
+            {
+                double u = (x * 3) % 1, h = new[] { 0.75, 1.0, 0.9 }[Math.Min(2, (int)(x * 3))];
+                return 0.05 + h * Math.Pow(1 - Math.Abs(2 * u - 1), 4);
+            }
+            default:                                                                     // chainsaw: jagged teeth on a hump
+            {
+                double env = 0.1 + 0.45 * Math.Max(0, 1 - Math.Abs(2 * x - 1.1));
+                return env * (0.75 + 0.45 * ((x * 7) % 1));
+            }
+        }
+    }
+
+    void StepCustom(double h)
+    {
+        double w0 = curW, sub = 0.25; // shapes can last just 1 ms, so move in 0.25 ms steps
+        for (double done = 0; done < h - 1e-9; done += sub)
+        {
+            double tt = T - h + done + sub;
+            if (segLen <= 0) { segStart = tt - sub; segLen = NewSegLen(); }
+            while (tt >= segStart + segLen) { segStart += segLen; SegIdx = (SegIdx + 1) % 6; segLen = NewSegLen(); }
+            double v = SegShape(SegIdx, (tt - segStart) / segLen);
+            double target = W * (0.4 + 1.5 * (2 * v - 1));
+            curW += (target - curW) * (1 - Math.Exp(-sub / 0.3));
+            Th += curW * sub;
+        }
+        curA = (curW - w0) / h;
+    }
+    double NewSegLen() { return SegRange[SegSpeed, 0] + rng.NextDouble() * (SegRange[SegSpeed, 1] - SegRange[SegSpeed, 0]); }
 
     double Clock(double x) { return x + Off + Drift * x / 1000; }
     public double Delay()
@@ -126,6 +174,14 @@ class Sim
                 if (p != null && s.T - p.T > 0.5) j = (s.A - p.A) / (s.T - p.T);
                 return s.Th + s.W * age + 0.5 * s.A * age * age + j * age * age * age / 6;
             case 4: return PredictShape(s, age);
+            case 5: // average speed over the last ~100 ms: fast wiggles cancel out
+            {
+                Snap o = null;
+                for (int i = recv.Count - 1; i >= 0; i--) if (recv[i].T <= s.T - 100) { o = recv[i]; break; }
+                if (o == null) o = p;
+                if (o == null || s.T - o.T < 0.5) return s.Th + s.W * age;
+                return s.Th + (s.Th - o.Th) / (s.T - o.T) * age;
+            }
             default: return s.Th + s.W * age + 0.5 * s.A * age * age;
         }
     }
@@ -355,6 +411,7 @@ class Sim
     {
         T += h;
         if (Move == 0) Th += Omega(T) * h;
+        else if (Move == CUSTOM) StepCustom(h);
         else
         {
             double target, tau = 25; // speeds can't change instantly, so sharp corners get slightly rounded
@@ -396,7 +453,7 @@ class Sim
         double age = Math.Max(-200, Math.Min(hostNow - s.T, 3000));
         if (age > 0) ageEst = ageEst * 0.995 + age * 0.005;
         Snap b = Before(s);
-        if (PredMode != ADAPTIVE || Err[0] == 0) { Chosen = PredMode == ADAPTIVE ? 1 : PredMode; return Predict(Chosen, s, b, age); }
+        if (PredMode != ADAPTIVE || Err[0] == 0) { Chosen = PredMode == ADAPTIVE ? 5 : PredMode; return Predict(Chosen, s, b, age); } // until scored, start with the safest method
         // adaptive: blend all methods, each weighted by how accurate it has been lately
         double sum = 0, wsum = 0, best = 0; int bi = 1;
         for (int i = 0; i < NM; i++)
@@ -709,7 +766,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "1.7";
+    const string AppVersion = "1.8";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -980,6 +1037,7 @@ class MainForm : Form
                 };
                 pick("Method", Sim.PredNames, sim.PredMode, v => { sim.PredMode = v; });
                 pick("Movement", Sim.MoveNames, sim.Move, v => { sim.Move = v; sim.Reset(); acc = 0; });
+                pick("Saatuoi wave", Sim.SegSpeeds, sim.SegSpeed, v => { sim.SegSpeed = v; sim.Reset(); acc = 0; });
                 predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
                 gFix0.Controls.Add(predInfo);
             }
@@ -1177,8 +1235,10 @@ class MainForm : Form
                 if (k == "notify") { setNotify = on; continue; }
                 if (k == "log") { setLog = on; continue; }
                 if (k == "predmode" && int.TryParse(v, out iv)) { sim.PredMode = iv == 4 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(3, iv)); continue; } // older versions
-                if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
+                if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = iv == 5 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(4, iv)); continue; } // version 1.7
+                if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
+                if (k == "segspeed" && int.TryParse(v, out iv)) { sim.SegSpeed = Math.Max(0, Math.Min(3, iv)); continue; }
                 if (k == "move" && int.TryParse(v, out iv)) { sim.Move = Math.Max(0, Math.Min(Sim.MoveNames.Length - 1, iv)); continue; }
                 if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
                 double d;
@@ -1205,8 +1265,9 @@ class MainForm : Form
             lines.Add("closetotray=" + (setCloseToTray ? "1" : "0"));
             lines.Add("notify=" + (setNotify ? "1" : "0"));
             lines.Add("log=" + (setLog ? "1" : "0"));
-            lines.Add("pred=" + sim.PredMode);
+            lines.Add("pred3=" + sim.PredMode);
             lines.Add("move=" + sim.Move);
+            lines.Add("segspeed=" + sim.SegSpeed);
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }

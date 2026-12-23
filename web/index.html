@@ -68,7 +68,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     .pick select{font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}
     .pinfo{font-size:13px;color:var(--grey);margin:6px 0 0;min-height:1.4em}
     </style>
-    <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"></select></label></div>
+    <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"></select></label><label>Saatuoi wave changes shape every <select id="pseg"></select></label></div>
     <p class="pinfo" id="pinfo"></p>
     <div class="acts">
       <button id="measure">Measure my connection</button>
@@ -165,10 +165,11 @@ const EX=[
  ['Redundancy','Repeat the last two snapshots in every packet. A single lost packet then changes nothing, so you never need to wait for a resend. Cost: slightly bigger packets.'],
  ['Smooth corrections','When a fresh update disagrees with the prediction, do not snap. Hide the jump and blend it away over about 100 ms. Cost: a few ms of extra error while the blend runs.']];
 const PR={'LAN':{lat:2,jit:1,loss:0},'Home Wi-Fi':{lat:25,jit:10,loss:1},'4G mobile':{lat:70,jit:30,loss:2},'Bad Wi-Fi':{lat:120,jit:70,loss:8},'Satellite':{lat:300,jit:40,loss:3}};
-const PNAMES=['Sine wave','Velocity + acceleration','Damped','Jerk-aware','Shape match (any wave)','Adaptive (best of all)'],TAU=150;
-const MOVES=['Smooth (driving)','Dodging (random chase)','Sine wave','Damped sine wave','Triangle wave','Square wave','Rectangular wave','Sawtooth wave','Pulse (dash bursts)','Step (holds a speed)','Complex wave','Arbitrary (staircase)'];
-let P={lat:70,jit:30,loss:2,rate:20,off:150,drift:4}, M={sync:true,stale:true,pred:true,red:true,smooth:true}, PM={mode:5,move:0,v:2};
-try{const s=JSON.parse(localStorage.getItem('desync-v1')||'null');if(s){Object.assign(P,s.P);Object.assign(M,s.M);if(s.PM){Object.assign(PM,s.PM);if(s.PM.move===undefined&&s.PM.dodge)PM.move=1;if(!s.PM.v){if(PM.mode===4)PM.mode=5;PM.v=2}}}}catch(e){}
+const PNAMES=['Sine wave','Velocity + acceleration','Damped','Jerk-aware','Shape match (any wave)','Average speed (last 100 ms)','Adaptive (best of all)'],TAU=150;
+const MOVES=['Smooth (driving)','Dodging (random chase)','Sine wave','Damped sine wave','Triangle wave','Square wave','Rectangular wave','Sawtooth wave','Pulse (dash bursts)','Step (holds a speed)','Complex wave','Arbitrary (staircase)','Saatuoi wave'];
+const SEGSPEEDS=[['1-10 ms (random)',1,10],['10-50 ms (random)',10,50],['50-200 ms (random)',50,200],['200-1000 ms (random)',200,1000]];
+let P={lat:70,jit:30,loss:2,rate:20,off:150,drift:4}, M={sync:true,stale:true,pred:true,red:true,smooth:true}, PM={mode:6,move:0,seg:0,v:3};
+try{const s=JSON.parse(localStorage.getItem('desync-v1')||'null');if(s){Object.assign(P,s.P);Object.assign(M,s.M);if(s.PM){Object.assign(PM,s.PM);if(s.PM.move===undefined&&s.PM.dodge)PM.move=1;if(!s.PM.v){if(PM.mode===4)PM.mode=5;PM.v=2}if(PM.v===2){if(PM.mode===5)PM.mode=6;PM.v=3}}}}catch(e){}
 const save=()=>{try{localStorage.setItem('desync-v1',JSON.stringify({P,M,PM}))}catch(e){}};
 
 $('presets').innerHTML=Object.keys(PR).map(n=>`<button data-p="${n}" aria-pressed="false">${n}</button>`).join('');
@@ -186,6 +187,8 @@ for(const f of FX)$('f-'+f.k).addEventListener('change',e=>{M[f.k]=e.target.chec
 $('presets').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;Object.assign(P,PR[b.dataset.p]);syncUI();save()});
 $('pmode').innerHTML=PNAMES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
 $('pmove').innerHTML=MOVES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
+$('pseg').innerHTML=SEGSPEEDS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pseg').value=String(PM.seg||0);
+$('pseg').addEventListener('change',e=>{PM.seg=+e.target.value;save();reset()});
 $('pmode').value=String(PM.mode);$('pmove').value=String(PM.move);
 $('pmode').addEventListener('change',e=>{PM.mode=+e.target.value;save()});
 $('pmove').addEventListener('change',e=>{PM.move=+e.target.value;save();reset()});
@@ -196,14 +199,15 @@ const W=2*Math.PI/6000; // mean angular speed, rad per ms
 const omega=t=>W*(1+0.6*Math.sin(t*0.0013)+0.35*Math.sin(t*0.0037+1));
 let t,th,ev,seq,hist,nextSend,nextPing,nv,fx,samples,hist2,paused=false;
 // prediction: 0 sine, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 adaptive blend of 0-4
-const NM=5,ADAPT=5,GD=10;
-let recv,ageEst,err,chosen,curW,curA,dTarget,dUntil,stepLv,stepUntil,shape,lastFit;
+const NM=6,ADAPT=6,GD=10;
+const CUSTOM=12;
+let recv,ageEst,err,chosen,curW,curA,dTarget,dUntil,stepLv,stepUntil,shape,lastFit,segIdx,segStart,segLen;
 function reset(){
  t=0;th=0;ev=[];seq=0;hist=[];nextSend=0;nextPing=0;
  nv={th:0,ok:false};
  fx={latest:null,prev:null,off:0,pings:[],corr:0,lastTarget:null,disp:0,jumps:[]};
  samples=[];
- recv=[];ageEst=100;err=[0,0,0,0,0];chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;stepLv=W;stepUntil=0;shape={ok:false};lastFit=-1e9;
+ recv=[];ageEst=100;err=[0,0,0,0,0,0];segIdx=0;segStart=0;segLen=0;chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;stepLv=W;stepUntil=0;shape={ok:false};lastFit=-1e9;
 }
 reset();
 const hostW=()=>PM.move===0?omega(t):curW;
@@ -223,6 +227,29 @@ function shapeTarget(x){ // the speed each wave shape asks for (one cycle per se
   case 11:return W*(-0.6+0.6*Math.floor(((x/1500)%1)*5)); // 5-step staircase every 1.5 s
  }
  return omega(x);
+}
+// Saatuoi wave: triangle, square, sawtooth, synth, complex, chainsaw in a loop, each lasting a random length
+function segShape(k,x){ // height 0..1 of each shape across its own length x = 0..1, as drawn
+ switch(k){
+  case 0:return 1-Math.abs(2*x-1);                                  // triangle
+  case 1:return 1;                                                  // square
+  case 2:return 0.1+0.5*(x<0.45?x/0.45:(1-x)/0.55);                 // sawtooth: slow rise, slow fall
+  case 3:return 0.85*Math.sqrt(Math.max(0,1-(2*x-1)**2));           // synth: round arch
+  case 4:{const u=(x*3)%1,h=[0.75,1,0.9][Math.min(2,Math.floor(x*3))];return 0.05+h*(1-Math.abs(2*u-1))**4} // complex: 3 spikes
+ }
+ const env=0.1+0.45*Math.max(0,1-Math.abs(2*x-1.1));return env*(0.75+0.45*((x*7)%1)); // chainsaw: jagged teeth on a hump
+}
+const newSegLen=()=>{const r=SEGSPEEDS[PM.seg||0];return r[1]+Math.random()*(r[2]-r[1])};
+function stepCustom(h){ // shapes can last just 1 ms, so move in 0.25 ms steps
+ const w0=curW,sub=0.25;
+ for(let done=0;done<h-1e-9;done+=sub){
+  const tt=t-h+done+sub;
+  if(segLen<=0){segStart=tt-sub;segLen=newSegLen()}
+  while(tt>=segStart+segLen){segStart+=segLen;segIdx=(segIdx+1)%6;segLen=newSegLen()}
+  const target=W*(0.4+1.5*(2*segShape(segIdx,(tt-segStart)/segLen)-1));
+  curW+=(target-curW)*(1-Math.exp(-sub/0.3));th+=curW*sub;
+ }
+ curA=(curW-w0)/h;
 }
 function fitWave(s){ // sine: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
  const win=recv.filter(r=>r.t<=s.t&&r.t>s.t-2000);s.wave=false;
@@ -278,6 +305,12 @@ function predict(m,s,p,age){
   return s.th+s.vm*age+(s.w-s.vm)*Math.sin(k*age)/k+s.a*(1-Math.cos(k*age))/s.k2;
  }
  if(m===4)return predictShape(s,age);
+ if(m===5){ // average speed over the last ~100 ms: fast wiggles cancel out
+  let o=null;for(let i=recv.length-1;i>=0;i--)if(recv[i].t<=s.t-100){o=recv[i];break}
+  if(!o)o=p;
+  if(!o||s.t-o.t<0.5)return s.th+s.w*age;
+  return s.th+(s.th-o.th)/(s.t-o.t)*age;
+ }
  if(m===0)m=1;
  if(m===2)return s.th+s.w*age+s.a*TAU*(age-TAU*(1-Math.exp(-age/TAU)));
  let j=0;if(m===3&&p&&s.t-p.t>0.5)j=(s.a-p.a)/(s.t-p.t);
@@ -327,6 +360,7 @@ function ping(){
 function step(h){
  t+=h;
  if(PM.move===0)th+=omega(t)*h;
+ else if(PM.move===CUSTOM)stepCustom(h);
  else{
   let target,tau=25; // speeds can't change instantly, so sharp corners get slightly rounded
   if(PM.move===1){ // sprint, slow down, or cut back the other way
@@ -349,7 +383,7 @@ function fixedTarget(){
  const age=Math.max(-200,Math.min(hostNow-s.t,3000));
  if(age>0)ageEst=ageEst*0.995+age*0.005;
  const b=before(s);
- if(PM.mode!==ADAPT||err[0]===0){chosen=PM.mode===ADAPT?1:PM.mode;return predict(chosen,s,b,age)}
+ if(PM.mode!==ADAPT||err[0]===0){chosen=PM.mode===ADAPT?5:PM.mode;return predict(chosen,s,b,age)} // until scored, start with the safest method
  let sum=0,ws=0,best=0; // adaptive: blend every method, weighted by how accurate it has been lately
  for(let i=0;i<NM;i++){const w=1/(err[i]*err[i]+0.01);sum+=w*predict(i,s,b,age);ws+=w;if(w>best){best=w;chosen=i}}
  return sum/ws;
@@ -419,7 +453,7 @@ function stats(){
  $('nAvg').textContent=Math.round(n.avg)+' ms';$('nP95').textContent='worst 5%: '+Math.round(n.p95)+' ms';
  $('fAvg').textContent=Math.round(f.avg)+' ms';$('fP95').textContent='worst 5%: '+Math.round(f.p95)+' ms';
  $('gain').textContent=Math.round(g*100)+'%';
- const sn=['Sine','Vel+acc','Damped','Jerk','Shape'];
+ const sn=['Sine','Vel+acc','Damped','Jerk','Shape','Average'];
  $('pinfo').textContent=!M.pred?'Prediction is off.':err[0]===0?'Scoring the methods...':
   (shape.ok?'Shape match sees: '+shape.name+', '+(shape.P/1000).toFixed(2)+' s cycle. ':'Shape match: no repeating cycle. ')+(PM.mode===ADAPT?'Adaptive leans on: '+PNAMES[chosen]+'. ':'')+'Recent error: '+sn.map((n,i)=>n+' '+err[i].toFixed(1)+(i===chosen?' ms*':' ms')).join(', ')+' (* = most weight)';
  $('jumps').textContent='fixed client: '+(fx.jumps.length/10).toFixed(1)+' corrections/s'+(M.smooth?', smoothed':', visible as jumps');
