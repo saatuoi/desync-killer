@@ -312,6 +312,7 @@ function predict(m,s,p,age){
  if(m===4)return predictShape(s,age);
  if(m===5){ // average speed over the last ~100 ms: fast wiggles cancel out
   let o=null;for(let i=recv.length-1;i>=0;i--)if(recv[i].t<=s.t-100){o=recv[i];break}
+  if(!o&&recv.length&&s.t-recv[0].t>=30)o=recv[0]; // early on: use the oldest update we have
   if(!o)o=p;
   if(!o||s.t-o.t<0.5)return s.th+s.w*age;
   return s.th+(s.th-o.th)/(s.t-o.t)*age;
@@ -384,6 +385,7 @@ function step(h){
 function fixedTarget(){
  const s=fx.latest;if(!s)return null;
  if(!M.pred)return s.th;
+ if(M.sync&&!fx.pings.length)return s.th; // clocks not synced yet: we don't know how old updates are, so don't guess
  const hostNow=clientClock(t)+(M.sync?fx.off:0);
  const age=Math.max(-200,Math.min(hostNow-s.t,3000));
  if(age>0)ageEst=ageEst*0.995+age*0.005;

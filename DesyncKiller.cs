@@ -184,6 +184,7 @@ class Sim
             {
                 Snap o = null;
                 for (int i = recv.Count - 1; i >= 0; i--) if (recv[i].T <= s.T - 100) { o = recv[i]; break; }
+                if (o == null && recv.Count > 0 && s.T - recv[0].T >= 30) o = recv[0]; // early on: use the oldest update we have
                 if (o == null) o = p;
                 if (o == null || s.T - o.T < 0.5) return s.Th + s.W * age;
                 return s.Th + (s.Th - o.Th) / (s.T - o.T) * age;
@@ -455,6 +456,7 @@ class Sim
         Snap s = Latest;
         if (s == null) return null;
         if (!Pred) return s.Th;
+        if (Sync && pings.Count == 0) return s.Th; // clocks not synced yet: we don't know how old updates are, so don't guess
         double hostNow = Clock(T) + (Sync ? fxOff : 0);
         double age = Math.Max(-200, Math.Min(hostNow - s.T, 3000));
         if (age > 0) ageEst = ageEst * 0.995 + age * 0.005;
