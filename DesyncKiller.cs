@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -45,7 +45,7 @@ class Sim
     // movement: the player's speed follows one of these shapes
     public int Move;
     public static readonly string[] MoveNames = { "Smooth (driving)", "Dodging (random chase)", "Sine wave", "Damped sine wave", "Triangle wave",
-        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave" };
+        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave", "All waves mixed" };
 
     // what "Shape match" found in the latest movement
     public bool ShapeOK; public double ShapeP, ShapeCorr; public string ShapeName = "";
@@ -132,6 +132,39 @@ class Sim
         }
     }
 
+    // "All waves mixed": every shape at once, each on its own rhythm, then distorted like an overdriven guitar
+    public const int MIX = 13;
+    public static readonly string[] DistNames = { "None", "Light (soft overdrive)", "Heavy (overdrive + bitcrush)", "Extreme (+ glitches)" };
+    public int Dist = 1;
+    double mixStep, mixStepUntil, glitchVal, glitchUntil;
+    static double Fr(double t, double p) { return ((t / p) % 1 + 1) % 1; }
+    double MixValue(double t, double saatuoi) // returns roughly -1..1
+    {
+        double sum =
+              Math.Sin(2 * Math.PI * Fr(t, 1000))                                                 // sine
+            + Math.Sin(2 * Math.PI * (t % 3000) / 600) * Math.Exp(-(t % 3000) / 900)             // damped sine
+            + (1 - 4 * Math.Abs(Fr(t, 770) - 0.5))                                                // triangle
+            + (Fr(t, 1300) < 0.5 ? 1 : -1)                                                        // square
+            + (Fr(t + 200, 900) < 0.3 ? 1 : -0.6)                                                 // rectangular
+            + (2 * Fr(t, 610) - 1)                                                                // sawtooth
+            + (Fr(t, 1700) < 0.12 ? 2.5 : -0.3)                                                   // pulse
+            + mixStep                                                                             // step
+            + 0.6 * (Math.Sin(2 * Math.PI * t / 370 + 1) + Math.Sin(2 * Math.PI * t / 230 + 2))  // complex
+            + (-1 + 0.5 * Math.Floor(Fr(t, 1500) * 5))                                            // staircase
+            + (2 * saatuoi - 1);                                                                  // Saatuoi wave
+        double m = sum / 4.0;
+        switch (Dist)
+        {
+            case 0: return Math.Max(-1.3, Math.Min(1.3, m));
+            case 1: return Math.Tanh(2 * m) / Math.Tanh(2);
+            case 2: return Math.Round(Math.Tanh(5 * m) * 3.5) / 3.5;                          // 8 levels
+            default:
+                if (t < glitchUntil) return glitchVal;                                         // frozen glitch
+                if (rng.NextDouble() < 0.002) { glitchVal = rng.NextDouble() * 2 - 1; glitchUntil = t + 5 + rng.NextDouble() * 40; return glitchVal; }
+                return Math.Round(Math.Tanh(10 * m) * 1.5) / 1.5;                             // 4 levels
+        }
+    }
+
     void StepCustom(double h)
     {
         // move in steps much shorter than the shortest shape: 0.25 ms normally, 0.025 ms when shapes last only 0.1 ms
@@ -145,6 +178,11 @@ class Sim
             double v = SegShape(SegIdx, (tt - segStart) / segLen);
             if (Flipped(tt)) v = 1 - v; // upside down: peaks become dips
             double target = W * (0.4 + 1.5 * (2 * v - 1));
+            if (Move == MIX)
+            {
+                if (tt >= mixStepUntil) { mixStep = new[] { -1.0, -0.2, 0.6, 1.0 }[rng.Next(4)]; mixStepUntil = tt + 500 + rng.NextDouble() * 1000; }
+                target = W * (0.4 + 1.5 * MixValue(tt, v));
+            }
             curW += (target - curW) * (1 - Math.Exp(-sub / tau));
             Th += curW * sub;
         }
@@ -420,7 +458,7 @@ class Sim
     {
         T += h;
         if (Move == 0) Th += Omega(T) * h;
-        else if (Move == CUSTOM) StepCustom(h);
+        else if (Move == CUSTOM || Move == MIX) StepCustom(h);
         else
         {
             double target, tau = 25; // speeds can't change instantly, so sharp corners get slightly rounded
@@ -776,7 +814,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "1.9";
+    const string AppVersion = "2.0";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1049,6 +1087,7 @@ class MainForm : Form
                 pick("Movement", Sim.MoveNames, sim.Move, v => { sim.Move = v; sim.Reset(); acc = 0; });
                 pick("Saatuoi wave", Sim.SegSpeeds, sim.SegSpeed, v => { sim.SegSpeed = v; sim.Reset(); acc = 0; });
                 pick("Flip", Sim.FlipNames, sim.Flip, v => { sim.Flip = v; });
+                pick("Distortion", Sim.DistNames, sim.Dist, v => { sim.Dist = v; });
                 predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
                 gFix0.Controls.Add(predInfo);
             }
@@ -1249,6 +1288,7 @@ class MainForm : Form
                 if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = iv == 5 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(4, iv)); continue; } // version 1.7
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
+                if (k == "dist" && int.TryParse(v, out iv)) { sim.Dist = Math.Max(0, Math.Min(Sim.DistNames.Length - 1, iv)); continue; }
                 if (k == "segflip" && int.TryParse(v, out iv)) { sim.Flip = Math.Max(0, Math.Min(Sim.FlipNames.Length - 1, iv)); continue; }
                 if (k == "segspeed" && int.TryParse(v, out iv)) { sim.SegSpeed = Math.Max(0, Math.Min(Sim.SegSpeeds.Length - 1, iv)); continue; }
                 if (k == "move" && int.TryParse(v, out iv)) { sim.Move = Math.Max(0, Math.Min(Sim.MoveNames.Length - 1, iv)); continue; }
@@ -1281,6 +1321,7 @@ class MainForm : Form
             lines.Add("move=" + sim.Move);
             lines.Add("segspeed=" + sim.SegSpeed);
             lines.Add("segflip=" + sim.Flip);
+            lines.Add("dist=" + sim.Dist);
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
