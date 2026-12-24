@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyVersion("2.3.1.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -477,7 +477,9 @@ class Sim
                         res += wt * r * r; sxxc += wt * (p.C - mx) * (p.C - mx);
                     }
                     double varB = (res / sw0) / Math.Max(1e-9, sxxc / sw0) / Math.Max(1, pings.Count - 2);
-                    fxSlope = Math.Max(-0.1, Math.Min(0.1, bsl * bsl / (bsl * bsl + varB) * bsl)); // trust the drift only as much as the pings support it
+                    double trust = bsl * bsl + varB > 1e-18 ? bsl * bsl / (bsl * bsl + varB) : 0; // identical pings (no jitter) would give 0/0
+                    fxSlope = Math.Max(-0.1, Math.Min(0.1, trust * bsl)); // trust the drift only as much as the pings support it
+                    if (double.IsNaN(fxSlope) || double.IsInfinity(fxSlope)) fxSlope = 0;
                 }
             });
         });
@@ -554,6 +556,7 @@ class Sim
     public void Frame(double dt)
     {
         double? target = FixedTarget();
+        if (target.HasValue && (double.IsNaN(target.Value) || double.IsInfinity(target.Value))) target = lastTarget; // safety: skip an invalid prediction
         if (target.HasValue)
         {
             if (lastTarget.HasValue)
@@ -565,6 +568,7 @@ class Sim
             corr *= Smooth ? Math.Exp(-dt / 100) : 0;
             Disp = target.Value + corr;
         }
+        if (double.IsNaN(Disp) || double.IsInfinity(Disp)) { Disp = Latest != null ? Latest.Th : Th; corr = 0; lastTarget = null; }
         if (NvOk || Latest != null)
             Samples.Add(new Sample { T = T, N = Math.Abs(NvTh - Th) / W, F = Math.Abs(Disp - Th) / W });
         while (Samples.Count > 0 && Samples[0].T < T - 15000) Samples.RemoveAt(0);
@@ -851,7 +855,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.3";
+    const string AppVersion = "2.3.1";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1131,8 +1135,8 @@ class MainForm : Form
                 Func<string, string[], int, Action<int>, ComboBox> pick = (label, items, sel, set) =>
                 {
                     Panel row = new Panel { Width = W - Px(18), Height = Px(34), Margin = new Padding(Px(18), 0, 0, Px(2)) };
-                    row.Controls.Add(new Label { Text = label, AutoSize = false, Width = Px(80), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
-                    ComboBox c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(240), Location = new Point(Px(80), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
+                    row.Controls.Add(new Label { Text = label, AutoSize = false, Width = Px(100), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
+                    ComboBox c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(240), Location = new Point(Px(100), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
                     c.Items.AddRange(items);
                     c.SelectedIndex = Math.Max(0, Math.Min(items.Length - 1, sel));
                     c.SelectedIndexChanged += (s2, e2) => { set(c.SelectedIndex); SaveSettings(); };
@@ -1894,8 +1898,19 @@ class MainForm : Form
             pn[i] = new PointF(x, T + ih - (float)(Math.Min(s.N, ym) / ym) * ih);
             pf[i] = new PointF(x, T + ih - (float)(Math.Min(s.F, ym) / ym) * ih);
         }
-        using (Pen p = new Pen(RedC, 1.5f * S)) g.DrawLines(p, pn);
-        using (Pen p = new Pen(Ink, 2f * S)) g.DrawLines(p, pf);
+        try
+        {
+            using (Pen p = new Pen(RedC, 1.5f * S)) g.DrawLines(p, Finite(pn));
+            using (Pen p = new Pen(Ink, 2f * S)) g.DrawLines(p, Finite(pf));
+        }
+        catch { } // a bad point must never crash the app
+    }
+    static PointF[] Finite(PointF[] pts)
+    {
+        List<PointF> o = new List<PointF>();
+        foreach (PointF q in pts) if (!float.IsNaN(q.X) && !float.IsNaN(q.Y) && !float.IsInfinity(q.X) && !float.IsInfinity(q.Y)) o.Add(q);
+        if (o.Count < 2) { o.Clear(); o.Add(PointF.Empty); o.Add(PointF.Empty); }
+        return o.ToArray();
     }
 
     protected override void SetVisibleCore(bool value)

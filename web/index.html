@@ -410,7 +410,8 @@ function ping(){
     const b=(w0*sxy-sx*sy)/den,a=(sy-b*sx)/w0,mx=sx/w0;let res=0,sxc=0;
     for(const p of fx.pings){const w=1/(p.rtt-best.rtt+5)**2,r=p.off-(a+b*p.c);res+=w*r*r;sxc+=w*(p.c-mx)**2}
     const varB=(res/w0)/Math.max(1e-9,sxc/w0)/Math.max(1,fx.pings.length-2);
-    fx.slope=Math.max(-0.1,Math.min(0.1,b*b/(b*b+varB)*b)); // trust the drift only as much as the pings support it
+    const trust=b*b+varB>1e-18?b*b/(b*b+varB):0; // identical pings (no jitter) would give 0/0
+    fx.slope=Math.max(-0.1,Math.min(0.1,trust*b))||0; // trust the drift only as much as the pings support it
    }});});
 }
 function step(h){
@@ -449,7 +450,8 @@ function fixedTarget(){
  return sum/ws;
 }
 function frame(dt){
- const target=fixedTarget();
+ let target=fixedTarget();
+ if(target!==null&&!Number.isFinite(target))target=fx.lastTarget; // safety: skip an invalid prediction
  if(target!==null){
   if(fx.lastTarget!==null){
    const expected=fx.lastTarget, jump=target-expected;
@@ -461,6 +463,7 @@ function frame(dt){
   fx.corr*=M.smooth?Math.exp(-dt/100):0;
   fx.disp=target+fx.corr;
  }
+ if(!Number.isFinite(fx.disp)){fx.disp=fx.latest?fx.latest.th:th;fx.corr=0;fx.lastTarget=null}
  if(nv.ok||fx.latest){
   const ne=Math.abs(nv.th-th)/W, fe=Math.abs(fx.disp-th)/W;
   samples.push({t,n:ne,f:fe});
