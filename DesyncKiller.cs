@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.3.1.0")]
+[assembly: AssemblyVersion("2.4.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -45,7 +45,7 @@ class Sim
     // movement: the player's speed follows one of these shapes
     public int Move;
     public static readonly string[] MoveNames = { "Smooth (driving)", "Dodging (random chase)", "Sine wave", "Damped sine wave", "Triangle wave",
-        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave", "All waves mixed" };
+        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave", "All waves mixed", "Complex 2", "Chainsaw" };
 
     // what "Shape match" found in the latest movement
     public bool ShapeOK; public double ShapeP, ShapeCorr; public string ShapeName = "";
@@ -107,6 +107,8 @@ class Sim
             case 9: return stepLevel;
             case 10: return W * (0.5 + 0.9 * Math.Sin(2 * Math.PI * t / 1000) + 0.5 * Math.Sin(2 * Math.PI * t / 370 + 1) + 0.35 * Math.Sin(2 * Math.PI * t / 230 + 2));
             case 11: return W * (-0.6 + 0.6 * Math.Floor(((t / 1500) % 1) * 5)); // 5-step staircase every 1.5 s
+            case 14: return W * (0.4 + 1.5 * (2 * SegShape(4, ph) - 1)); // Complex 2: your three sharp spikes, once per second
+            case 15: return W * (0.4 + 1.5 * (2 * Math.Min(1, (SegShape(5, ph) - 0.075) / 0.585) - 1)); // Chainsaw: your jagged teeth on a hump, stretched to full height
             default: return Omega(t);
         }
     }
@@ -500,7 +502,7 @@ class Sim
         else if (Move == CUSTOM || Move == MIX) StepCustom(h);
         else
         {
-            double target, tau = 25; // speeds can't change instantly, so sharp corners get slightly rounded
+            double target, tau = Move == 14 || Move == 15 ? 5 : 25; // speeds can't change instantly, so sharp corners get slightly rounded (less for your hand-drawn waves)
             if (Move == 1)
             {
                 if (T >= dodgeUntil) // new move: sprint, slow down, or cut back the other way
@@ -855,7 +857,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.3.1";
+    const string AppVersion = "2.4";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },

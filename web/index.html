@@ -169,7 +169,7 @@ const EX=[
  ['Smooth corrections','When a fresh update disagrees with the prediction, do not snap. Hide the jump and blend it away over about 100 ms. Cost: a few ms of extra error while the blend runs.']];
 const PR={'LAN':{lat:2,jit:1,loss:0},'Home Wi-Fi':{lat:25,jit:10,loss:1},'4G mobile':{lat:70,jit:30,loss:2},'Bad Wi-Fi':{lat:120,jit:70,loss:8},'Satellite':{lat:300,jit:40,loss:3}};
 const PNAMES=['Sine wave','Velocity + acceleration','Damped','Jerk-aware','Shape match (any wave)','Average speed (last 100 ms)','Adaptive (best of all)'],TAU=150;
-const MOVES=['Smooth (driving)','Dodging (random chase)','Sine wave','Damped sine wave','Triangle wave','Square wave','Rectangular wave','Sawtooth wave','Pulse (dash bursts)','Step (holds a speed)','Complex wave','Arbitrary (staircase)','Saatuoi wave','All waves mixed'];
+const MOVES=['Smooth (driving)','Dodging (random chase)','Sine wave','Damped sine wave','Triangle wave','Square wave','Rectangular wave','Sawtooth wave','Pulse (dash bursts)','Step (holds a speed)','Complex wave','Arbitrary (staircase)','Saatuoi wave','All waves mixed','Complex 2','Chainsaw'];
 const DISTS=['None','Light (soft overdrive)','Heavy (overdrive + bitcrush)','Extreme (+ glitches)'];
 const FLIPS=[['Normal',0],['Upside down',0],['Flip every 10 ms',10],['Flip every 50 ms',50],['Flip every 250 ms',250],['Flip every 1 s',1000],['Flip every 3 s',3000]];
 const flipped=x=>PM.flip===1||(PM.flip>=2&&Math.floor(x/FLIPS[PM.flip][1])%2===1);
@@ -240,6 +240,8 @@ function shapeTarget(x){ // the speed each wave shape asks for (one cycle per se
   case 9:return stepLv;
   case 10:return W*(0.5+0.9*Math.sin(2*Math.PI*x/1000)+0.5*Math.sin(2*Math.PI*x/370+1)+0.35*Math.sin(2*Math.PI*x/230+2));
   case 11:return W*(-0.6+0.6*Math.floor(((x/1500)%1)*5)); // 5-step staircase every 1.5 s
+  case 14:return S(2*segShape(4,ph)-1); // Complex 2: your three sharp spikes, once per second
+  case 15:return S(2*Math.min(1,(segShape(5,ph)-0.075)/0.585)-1); // Chainsaw: your jagged teeth on a hump, stretched to full height
  }
  return omega(x);
 }
@@ -422,7 +424,7 @@ function step(h){
  if(PM.move===0)th+=omega(t)*h;
  else if(PM.move===CUSTOM||PM.move===MIX)stepCustom(h);
  else{
-  let target,tau=25; // speeds can't change instantly, so sharp corners get slightly rounded
+  let target,tau=PM.move===14||PM.move===15?5:25; // speeds can't change instantly, so sharp corners get slightly rounded
   if(PM.move===1){ // sprint, slow down, or cut back the other way
    if(t>=dUntil){const r=Math.random();dTarget=r<0.3?-W*(0.6+Math.random()*0.8):W*(0.3+Math.random()*1.9);dUntil=t+250+Math.random()*550}
    target=dTarget;tau=60;
