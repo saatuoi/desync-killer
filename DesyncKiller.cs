@@ -63,8 +63,8 @@ class Sim
     // Saatuoi wave: triangle, square, sawtooth, synth, complex, chainsaw in a loop; each shape lasts a random SegMin-SegMax ms
     public const int CUSTOM = 12;
     public static readonly string[] SegNames = { "Triangle", "Square", "Sawtooth", "Synth", "Complex", "Chainsaw" };
-    public static readonly string[] SegSpeeds = { "1-10 ms (random)", "10-50 ms (random)", "50-200 ms (random)", "200-1000 ms (random)" };
-    static readonly double[,] SegRange = { { 1, 10 }, { 10, 50 }, { 50, 200 }, { 200, 1000 } };
+    public static readonly string[] SegSpeeds = { "1-10 ms (random)", "10-50 ms (random)", "50-200 ms (random)", "200-1000 ms (random)", "0.1-0.5 ms (random)" };
+    static readonly double[,] SegRange = { { 1, 10 }, { 10, 50 }, { 50, 200 }, { 200, 1000 }, { 0.1, 0.5 } };
     public int SegSpeed;                // index into SegRange
     // flip: 0 normal, 1 upside down, 2+ flip back and forth every FlipEvery[i] ms
     public static readonly string[] FlipNames = { "Normal", "Upside down", "Flip every 10 ms", "Flip every 50 ms", "Flip every 250 ms", "Flip every 1 s", "Flip every 3 s" };
@@ -134,7 +134,9 @@ class Sim
 
     void StepCustom(double h)
     {
-        double w0 = curW, sub = 0.25; // shapes can last just 1 ms, so move in 0.25 ms steps
+        // move in steps much shorter than the shortest shape: 0.25 ms normally, 0.025 ms when shapes last only 0.1 ms
+        double sub = Math.Min(0.25, SegRange[SegSpeed, 0] / 4), tau = Math.Min(0.3, SegRange[SegSpeed, 0] / 5), w0 = curW;
+        sub = h / Math.Max(1, Math.Round(h / sub));
         for (double done = 0; done < h - 1e-9; done += sub)
         {
             double tt = T - h + done + sub;
@@ -143,7 +145,7 @@ class Sim
             double v = SegShape(SegIdx, (tt - segStart) / segLen);
             if (Flipped(tt)) v = 1 - v; // upside down: peaks become dips
             double target = W * (0.4 + 1.5 * (2 * v - 1));
-            curW += (target - curW) * (1 - Math.Exp(-sub / 0.3));
+            curW += (target - curW) * (1 - Math.Exp(-sub / tau));
             Th += curW * sub;
         }
         curA = (curW - w0) / h;
@@ -1248,7 +1250,7 @@ class MainForm : Form
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
                 if (k == "segflip" && int.TryParse(v, out iv)) { sim.Flip = Math.Max(0, Math.Min(Sim.FlipNames.Length - 1, iv)); continue; }
-                if (k == "segspeed" && int.TryParse(v, out iv)) { sim.SegSpeed = Math.Max(0, Math.Min(3, iv)); continue; }
+                if (k == "segspeed" && int.TryParse(v, out iv)) { sim.SegSpeed = Math.Max(0, Math.Min(Sim.SegSpeeds.Length - 1, iv)); continue; }
                 if (k == "move" && int.TryParse(v, out iv)) { sim.Move = Math.Max(0, Math.Min(Sim.MoveNames.Length - 1, iv)); continue; }
                 if (Array.IndexOf(FKey, k) >= 0) { SetFix(k, v == "1"); continue; }
                 double d;
