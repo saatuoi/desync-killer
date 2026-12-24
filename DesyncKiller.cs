@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -592,11 +592,6 @@ class MvS
     public int Copies = 3;                    // how many recent inputs each packet carries
     public double KDx, KDy; public bool KDash, Manual;
     public int Dropped;
-    // lying-client demo: each move claims LieMs more time than really passed, so the client says it is further ahead
-    public double LieMs;
-    public int Rejected; public bool Kicked;
-    public List<double> Flags;                 // times the server's speed check rejected a move
-    double srvCredit;                          // how much movement time the server will still accept
     public List<double[]> Pulls;               // {time, size}
     public List<double[]> Gaps;                // {time, gap}
     public double FlashT = -1e9, FX0, FY0, FX1, FY1;
@@ -610,8 +605,7 @@ class MvS
         pending = new SortedDictionary<int, Inp>(); gapSince = -1;
         hist = new List<Inp>(); sent = new List<Inp>(); seq = 0; cliAck = -1;
         nextIn = nextState = dashUntil = botUntil = 0; botDx = botDy = 0;
-        Dropped = 0; Rejected = 0; Kicked = false; Flags = new List<double>(); srvCredit = 100;
-        Pulls = new List<double[]>(); Gaps = new List<double[]>(); FlashT = -1e9;
+        Dropped = 0; Pulls = new List<double[]>(); Gaps = new List<double[]>(); FlashT = -1e9;
     }
 
     void At(double when, Action fn)
@@ -648,7 +642,7 @@ class MvS
         double len = Math.Sqrt(dx * dx + dy * dy);
         if (len > 0) { dx /= len; dy /= len; }
         if (dashEdge) dashUntil = T + 150;
-        Inp inp = new Inp { Seq = ++seq, Dx = dx, Dy = dy, Dt = InDt + LieMs, Dash = T < dashUntil };
+        Inp inp = new Inp { Seq = ++seq, Dx = dx, Dy = dy, Dt = InDt, Dash = T < dashUntil };
         Apply(ref Cx, ref Cy, inp);
         hist.Add(inp);
         sent.Add(inp); while (sent.Count > Math.Max(1, Copies)) sent.RemoveAt(0);
@@ -668,18 +662,7 @@ class MvS
             Inp next;
             if (pending.TryGetValue(sLast + 1, out next))
             {
-                pending.Remove(sLast + 1); sLast++; gapSince = -1;
-                if (Kicked) continue;
-                // speed check: a move can't claim more time than has really passed (plus a small allowance for jitter)
-                if (next.Dt > srvCredit + 30)
-                {
-                    Rejected++; Flags.Add(T);
-                    while (Flags.Count > 0 && Flags[0] < T - 10000) Flags.RemoveAt(0);
-                    if (Flags.Count >= 30) Kicked = true; // too many fake moves: anti-cheat kicks you
-                    continue;                             // rejected: the server doesn't move you
-                }
-                srvCredit -= next.Dt; Apply(ref Sx, ref Sy, next);
-                continue;
+                pending.Remove(sLast + 1); Apply(ref Sx, ref Sy, next); sLast++; gapSince = -1; continue;
             }
             if (pending.Count == 0) break;
             if (gapSince < 0) gapSince = T;
@@ -715,8 +698,7 @@ class MvS
     public void Step(double h)
     {
         T += h;
-        srvCredit = Math.Min(250, srvCredit + h);
-        while (T >= nextIn) { if (!Kicked) InputTick(); nextIn += InDt; }
+        while (T >= nextIn) { InputTick(); nextIn += InDt; }
         ServerProcess();
         while (T >= nextState) { SendState(); nextState += 1000 / p.Rate; }
         while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
@@ -869,7 +851,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.2";
+    const string AppVersion = "2.3";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -893,7 +875,6 @@ class MainForm : Form
     {
         using (Graphics g = CreateGraphics()) S = g.DpiX / 96f;
         mvs = new MvS(sim);
-        mvs.LieMs = Program.StartLie;
         Text = "Desync Killer";
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         BackColor = BG; ForeColor = Ink;
@@ -1193,27 +1174,6 @@ class MainForm : Form
             }
         }
         gFix1.Controls.Add(Note("Try it: set Packet loss to 10% and turn off \"Repeat recent inputs\" (or drop it to x2), or turn off Reconciliation to see the constant pull-back from latency alone.", W));
-        Label lh = Heading("Lying client (demo)");
-        lh.ForeColor = RedC;
-        gFix1.Controls.Add(lh);
-        Label warn = new Label
-        {
-            Text = "WARNING: this is cheating. Faking your position in a real game breaks Roblox's rules (and most games' rules) and can get your account banned. "
-                 + "Desync Killer never does this to real games. This demo only shows why it fails: the server's speed check rejects the fake moves and pulls you back, and too many gets you kicked.",
-            ForeColor = Color.White, BackColor = Color.FromArgb(120, 0, 20), AutoSize = true, MaximumSize = new Size(W - Px(24), 0),
-            Padding = new Padding(Px(8)), Margin = new Padding(0, 0, 0, Px(6)), Font = new Font("Segoe UI", 9f, FontStyle.Bold)
-        };
-        gFix1.Controls.Add(warn);
-        {
-            Panel row = new Panel { Width = W, Height = Px(36), Margin = new Padding(0, 0, 0, Px(4)) };
-            row.Controls.Add(new Label { Text = "Lie", AutoSize = false, Width = Px(60), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
-            ComboBox lc = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(260), Location = new Point(Px(60), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
-            lc.Items.AddRange(new object[] { "Off (honest)", "3 ms ahead per move", "10 ms ahead per move", "50 ms ahead per move" });
-            lc.SelectedIndex = 0;
-            lc.SelectedIndexChanged += (s2, e2) => { mvs.LieMs = new[] { 0.0, 3, 10, 50 }[lc.SelectedIndex]; mvs.Reset(); acc = 0; };
-            row.Controls.Add(lc);
-            gFix1.Controls.Add(row);
-        }
         side.Controls.Add(gFix1);
 
         gActs = Group();
@@ -1563,11 +1523,9 @@ class MainForm : Form
         double g = 0; foreach (double[] x in mvs.Gaps) g += x[1];
         g = mvs.Gaps.Count > 0 ? g / mvs.Gaps.Count : 0;
         mvGap.Text = Math.Round(g / MvS.Speed) + " ms";
-        mvDrop.Text = mvs.LieMs > 0 ? "fake moves rejected: " + mvs.Rejected : "inputs the server never got: " + mvs.Dropped;
+        mvDrop.Text = "inputs the server never got: " + mvs.Dropped;
         double rate = mvs.Pulls.Count / mins;
-        if (mvs.Kicked) mvHead.Text = "Kicked: the server's speed check caught too many fake moves. Lying never got you ahead.";
-        else if (mvs.LieMs > 0) mvHead.Text = "Lying client: the server rejects the fake moves and keeps pulling you back.";
-        else if (!mvs.Reconcile) mvHead.Text = "No reconciliation: every server update drags you back to where you were one round trip ago.";
+        if (!mvs.Reconcile) mvHead.Text = "No reconciliation: every server update drags you back to where you were one round trip ago.";
         else if (rate > 20) mvHead.Text = "Heavy rubber-banding: lost or late inputs mean the server never saw some of your moves.";
         else if (rate > 4) mvHead.Text = "Some rubber-banding: occasional lost inputs pull you back.";
         else mvHead.Text = "Smooth: the server agrees with where you think you are.";
@@ -1634,22 +1592,6 @@ class MainForm : Form
             g.FillEllipse(red, me.X - r, me.Y - r, 2 * r, 2 * r);
             g.DrawString("Me", f1, white, me.X, me.Y, sf);
         }
-        if (mvs.LieMs > 0)
-            {
-                using (Font wf = new Font("Segoe UI", 10f, FontStyle.Bold)) using (SolidBrush rb2 = new SolidBrush(RedC))
-                    g.DrawString("LYING CLIENT DEMO (cheating) - server rejected " + mvs.Rejected + " fake moves", wf, rb2, ox + 8, oy + 26);
-            }
-            if (mvs.Kicked)
-            {
-                float bw = Math.Min(w - 40, 560 * S), bh = 120 * S, bx = (w - bw) / 2, by = (h - bh) / 2;
-                using (SolidBrush bg2 = new SolidBrush(Color.FromArgb(235, 120, 0, 20))) g.FillRectangle(bg2, bx, by, bw, bh);
-                using (Font kf = new Font("Segoe UI", 20f, FontStyle.Bold)) using (Font kf2 = new Font("Segoe UI", 10f)) using (SolidBrush wb = new SolidBrush(Color.White))
-                {
-                    StringFormat c2 = new StringFormat { Alignment = StringAlignment.Center };
-                    g.DrawString("KICKED BY ANTI-CHEAT", kf, wb, bx + bw / 2, by + 14 * S, c2);
-                    g.DrawString("The server's speed check caught 30 fake moves in 10 seconds.\nIn a real game, this is how accounts get banned. Press Reset to try again.", kf2, wb, new RectangleF(bx + 10, by + 60 * S, bw - 20, bh - 60 * S), c2);
-                }
-            }
         using (Font f = new Font("Segoe UI", 9f)) using (SolidBrush b = new SolidBrush(Grey))
             g.DrawString(mvs.Manual ? "You're in control" : (mvs.Auto ? "Auto-dodge bot playing - press WASD / arrows + Space to take over" : "Press WASD / arrows to move, Space to dodge"), f, b, ox + 8, oy + 6);
     }
@@ -2084,7 +2026,6 @@ static class Program
 
     public static int StartMode;
     public static bool Background;
-    public static double StartLie; // testing aid for the lying-client demo
 
     [STAThread]
     static void Main(string[] args)
@@ -2093,7 +2034,6 @@ static class Program
         {
             if (a.StartsWith("--mode=")) int.TryParse(a.Substring(7), out StartMode);
             if (a == "--background") Background = true;
-            if (a.StartsWith("--lie=")) double.TryParse(a.Substring(6), NumberStyles.Float, CultureInfo.InvariantCulture, out StartLie);
         }
         try { if (Environment.OSVersion.Version.Major >= 6) SetProcessDPIAware(); } catch { }
         Application.EnableVisualStyles();
