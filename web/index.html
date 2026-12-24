@@ -60,6 +60,9 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     <h2>Network</h2>
     <div class="presets" id="presets"></div>
     <div id="sliders"></div>
+    <label class="sl"><span>Drift changes</span><select id="pdrift" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Never (use the slider)</option><option value="1">Every 100 ms</option><option value="2">Every 1 s</option><option value="3">Every 5 s</option></select></label>
+    <label class="sl"><span>Direction</span><select id="pdriftdir" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Both ways</option><option value="1">Ahead only (clock runs fast)</option><option value="2">Behind only (clock runs slow)</option></select></label>
+    <p class="pinfo" id="driftnow"></p>
     <h2 style="margin-top:20px">Fixes on the fixed client</h2>
     <div class="fixes" id="fixes"></div>
     <style>
@@ -192,6 +195,9 @@ $('pmode').innerHTML=PNAMES.map((n,i)=>`<option value="${i}">${n}</option>`).joi
 $('pmove').innerHTML=MOVES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
 $('pseg').innerHTML=SEGSPEEDS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pseg').value=String(PM.seg||0);
 $('pflip').innerHTML=FLIPS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pflip').value=String(PM.flip||0);
+$('pdrift').value=String(PM.driftMode||0);$('pdriftdir').value=String(PM.driftDir||0);
+$('pdriftdir').addEventListener('change',e=>{PM.driftDir=+e.target.value;save()});
+$('pdrift').addEventListener('change',e=>{PM.driftMode=+e.target.value;save()});
 $('pdist').innerHTML=DISTS.map((x,i)=>`<option value="${i}">${x}</option>`).join('');$('pdist').value=String(PM.dist??1);
 $('pdist').addEventListener('change',e=>{PM.dist=+e.target.value;save()});
 $('pflip').addEventListener('change',e=>{PM.flip=+e.target.value;save()});
@@ -208,12 +214,14 @@ let t,th,ev,seq,hist,nextSend,nextPing,nv,fx,samples,hist2,paused=false;
 // prediction: 0 sine, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 adaptive blend of 0-4
 const NM=6,ADAPT=6,GD=10;
 const CUSTOM=12,MIX=13;
+let driftAcc=0,curDrift=0,driftUntil=0; // clock drift state
 let recv,ageEst,err,chosen,curW,curA,dTarget,dUntil,stepLv,stepUntil,shape,lastFit,segIdx,segStart,segLen,mixStep=0,mixStepUntil=0,glitchVal=0,glitchUntil=0;
 function reset(){
  t=0;th=0;ev=[];seq=0;hist=[];nextSend=0;nextPing=0;
  nv={th:0,ok:false};
  fx={latest:null,prev:null,off:0,pings:[],corr:0,lastTarget:null,disp:0,jumps:[]};
  samples=[];
+ driftAcc=0;driftUntil=0;curDrift=P.drift;
  recv=[];ageEst=100;err=[0,0,0,0,0,0];segIdx=0;segStart=0;segLen=0;chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;stepLv=W;stepUntil=0;shape={ok:false};lastFit=-1e9;
 }
 reset();
@@ -360,7 +368,9 @@ function score(s){ // predict from an older update to this one, about as far ahe
  const qp=before(q),h=s.t-q.t;
  for(let m=0;m<NM;m++){const e=Math.abs(predict(m,q,qp,h)-s.th)/W;err[m]=err[m]===0?e:err[m]*0.95+e*0.05}
 }
-const clientClock=x=>x+P.off+P.drift*x/1000;
+// clock drift: fixed (the slider), or a new random drift of -60..+60 ms/s on a timer
+const DRIFT_EVERY=[0,100,1000,5000];
+const clientClock=x=>x+P.off+driftAcc; // the client's clock, read now (x is always the current time)
 const delay=()=>{let g=Math.random()+Math.random()+Math.random();g=(g-1.5)/0.5;return Math.max(0.5,P.lat+Math.abs(g)*P.jit)};
 const lost=()=>Math.random()*100<P.loss;
 const at=(when,fn)=>{let i=ev.length;while(i>0&&ev[i-1].when>when)i--;ev.splice(i,0,{when,fn})};
@@ -390,11 +400,24 @@ function ping(){
  if(lost())return;
  at(t+delay(),()=>{const hostT=t;if(lost())return;
   at(t+delay(),()=>{const c2=clientClock(t);
-   fx.pings.push({rtt:c2-c1,off:hostT-(c1+c2)/2});if(fx.pings.length>6)fx.pings.shift();
-   fx.off=fx.pings.reduce((a,b)=>b.rtt<a.rtt?b:a).off;});});
+   fx.pings.push({rtt:c2-c1,off:hostT-(c1+c2)/2,c:(c1+c2)/2});if(fx.pings.length>8)fx.pings.shift();
+   const best=fx.pings.reduce((a,b)=>b.rtt<a.rtt?b:a);fx.off=best.off;fx.c=best.c;
+   // also measure how fast the clocks drift apart (weighted line through recent pings; quick pings count most)
+   let w0=0,sx=0,sy=0,sxx=0,sxy=0;
+   for(const p of fx.pings){const w=1/(p.rtt-best.rtt+5)**2;w0+=w;sx+=w*p.c;sy+=w*p.off;sxx+=w*p.c*p.c;sxy+=w*p.c*p.off}
+   const den=w0*sxx-sx*sx;fx.slope=0;
+   if(fx.pings.length>=3&&den>1e-9){
+    const b=(w0*sxy-sx*sy)/den,a=(sy-b*sx)/w0,mx=sx/w0;let res=0,sxc=0;
+    for(const p of fx.pings){const w=1/(p.rtt-best.rtt+5)**2,r=p.off-(a+b*p.c);res+=w*r*r;sxc+=w*(p.c-mx)**2}
+    const varB=(res/w0)/Math.max(1e-9,sxc/w0)/Math.max(1,fx.pings.length-2);
+    fx.slope=Math.max(-0.1,Math.min(0.1,b*b/(b*b+varB)*b)); // trust the drift only as much as the pings support it
+   }});});
 }
 function step(h){
  t+=h;
+ if(!PM.driftMode)curDrift=P.drift;
+ else if(t>=driftUntil){const r=Math.random();curDrift=PM.driftDir===1?r*60:PM.driftDir===2?-r*60:(2*r-1)*60;driftUntil=t+DRIFT_EVERY[PM.driftMode]}
+ driftAcc+=curDrift*h/1000;
  if(PM.move===0)th+=omega(t)*h;
  else if(PM.move===CUSTOM||PM.move===MIX)stepCustom(h);
  else{
@@ -416,7 +439,7 @@ function fixedTarget(){
  const s=fx.latest;if(!s)return null;
  if(!M.pred)return s.th;
  if(M.sync&&!fx.pings.length)return s.th; // clocks not synced yet: we don't know how old updates are, so don't guess
- const hostNow=clientClock(t)+(M.sync?fx.off:0);
+ const cNow=clientClock(t),hostNow=cNow+(M.sync?fx.off+(fx.slope||0)*(cNow-(fx.c||0)):0);
  const age=Math.max(-200,Math.min(hostNow-s.t,3000));
  if(age>0)ageEst=ageEst*0.995+age*0.005;
  const b=before(s);
@@ -490,6 +513,7 @@ function stats(){
  $('nAvg').textContent=Math.round(n.avg)+' ms';$('nP95').textContent='worst 5%: '+Math.round(n.p95)+' ms';
  $('fAvg').textContent=Math.round(f.avg)+' ms';$('fP95').textContent='worst 5%: '+Math.round(f.p95)+' ms';
  $('gain').textContent=Math.round(g*100)+'%';
+ $('driftnow').textContent=PM.driftMode?'Random drift right now: '+(curDrift>0?'+':'')+Math.round(curDrift)+' ms/s':'';
  const sn=['Sine','Vel+acc','Damped','Jerk','Shape','Average'];
  $('pinfo').textContent=!M.pred?'Prediction is off.':err[0]===0?'Scoring the methods...':
   (shape.ok?'Shape match sees: '+shape.name+', '+(shape.P/1000).toFixed(2)+' s cycle. ':'Shape match: no repeating cycle. ')+(PM.mode===ADAPT?'Adaptive leans on: '+PNAMES[chosen]+'. ':'')+'Recent error: '+sn.map((n,i)=>n+' '+err[i].toFixed(1)+(i===chosen?' ms*':' ms')).join(', ')+' (* = most weight)';

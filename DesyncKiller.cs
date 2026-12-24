@@ -20,12 +20,12 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
 class Sample { public double T, N, F; }
-class PingS { public double Rtt, Off; }
+class PingS { public double Rtt, Off, C; }
 
 class Sim
 {
@@ -55,7 +55,7 @@ class Sim
     public double T, Th;
     List<Ev> ev; int seq; List<Snap> hist; double nextSend, nextPing;
     public double NvTh; public bool NvOk;
-    public Snap Latest; double fxOff; List<PingS> pings; double corr; double? lastTarget;
+    public Snap Latest; double fxOff, fxC, fxSlope; List<PingS> pings; double corr; double? lastTarget;
     public double Disp; public List<double> Jumps; public List<Sample> Samples;
     List<Snap> recv; double ageEst;
     double curW, curA, dodgeTarget, dodgeUntil, stepLevel, stepUntil;
@@ -84,6 +84,7 @@ class Sim
         curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0; stepLevel = W; stepUntil = 0;
         SegIdx = 0; segStart = 0; segLen = 0;
         ShapeOK = false; ShapeName = ""; grid = null; lastFit = -1e9;
+        driftAcc = 0; curDrift = Drift; driftUntil = 0; fxC = 0; fxSlope = 0;
     }
 
     public static double Omega(double t) { return W * (1 + 0.6 * Math.Sin(t * 0.0013) + 0.35 * Math.Sin(t * 0.0037 + 1)); }
@@ -190,7 +191,15 @@ class Sim
     }
     double NewSegLen() { return SegRange[SegSpeed, 0] + rng.NextDouble() * (SegRange[SegSpeed, 1] - SegRange[SegSpeed, 0]); }
 
-    double Clock(double x) { return x + Off + Drift * x / 1000; }
+    // clock drift: fixed (the slider), or a new random drift of -60..+60 ms/s every DriftEvery[DriftMode] ms
+    public static readonly string[] DriftModeNames = { "Never (use the slider)", "Every 100 ms", "Every 1 s", "Every 5 s" };
+    static readonly double[] DriftEvery = { 0, 100, 1000, 5000 };
+    public int DriftMode;
+    public static readonly string[] DriftDirNames = { "Both ways", "Ahead only (clock runs fast)", "Behind only (clock runs slow)" };
+    public int DriftDir;
+    public double CurDrift { get { return curDrift; } }
+    double driftAcc, curDrift, driftUntil;
+    double Clock(double x) { return x + Off + driftAcc; } // the client's clock, read now (x is always the current time)
     public double Delay()
     {
         double g = rng.NextDouble() + rng.NextDouble() + rng.NextDouble();
@@ -445,11 +454,31 @@ class Sim
             At(T + Delay(), () =>
             {
                 double c2 = Clock(T);
-                pings.Add(new PingS { Rtt = c2 - c1, Off = hostT - (c1 + c2) / 2 });
-                if (pings.Count > 6) pings.RemoveAt(0);
+                pings.Add(new PingS { Rtt = c2 - c1, Off = hostT - (c1 + c2) / 2, C = (c1 + c2) / 2 });
+                if (pings.Count > 8) pings.RemoveAt(0);
                 PingS best = pings[0];
                 foreach (PingS p in pings) if (p.Rtt < best.Rtt) best = p;
-                fxOff = best.Off;
+                fxOff = best.Off; fxC = best.C;
+                // also measure how fast the clocks are drifting apart (weighted line through the recent pings; quick pings count most)
+                double sw0 = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+                foreach (PingS p in pings)
+                {
+                    double wt = 1 / Math.Pow(p.Rtt - best.Rtt + 5, 2);
+                    sw0 += wt; sx += wt * p.C; sy += wt * p.Off; sxx += wt * p.C * p.C; sxy += wt * p.C * p.Off;
+                }
+                double den = sw0 * sxx - sx * sx;
+                fxSlope = 0;
+                if (pings.Count >= 3 && den > 1e-9)
+                {
+                    double bsl = (sw0 * sxy - sx * sy) / den, asl = (sy - bsl * sx) / sw0, mx = sx / sw0, res = 0, sxxc = 0;
+                    foreach (PingS p in pings)
+                    {
+                        double wt = 1 / Math.Pow(p.Rtt - best.Rtt + 5, 2), r = p.Off - (asl + bsl * p.C);
+                        res += wt * r * r; sxxc += wt * (p.C - mx) * (p.C - mx);
+                    }
+                    double varB = (res / sw0) / Math.Max(1e-9, sxxc / sw0) / Math.Max(1, pings.Count - 2);
+                    fxSlope = Math.Max(-0.1, Math.Min(0.1, bsl * bsl / (bsl * bsl + varB) * bsl)); // trust the drift only as much as the pings support it
+                }
             });
         });
     }
@@ -457,6 +486,14 @@ class Sim
     public void Step(double h)
     {
         T += h;
+        if (DriftMode == 0) curDrift = Drift;
+        else if (T >= driftUntil)
+        {
+            double r = rng.NextDouble();
+            curDrift = DriftDir == 1 ? r * 60 : DriftDir == 2 ? -r * 60 : (2 * r - 1) * 60;
+            driftUntil = T + DriftEvery[DriftMode];
+        }
+        driftAcc += curDrift * h / 1000;
         if (Move == 0) Th += Omega(T) * h;
         else if (Move == CUSTOM || Move == MIX) StepCustom(h);
         else
@@ -497,7 +534,7 @@ class Sim
         if (s == null) return null;
         if (!Pred) return s.Th;
         if (Sync && pings.Count == 0) return s.Th; // clocks not synced yet: we don't know how old updates are, so don't guess
-        double hostNow = Clock(T) + (Sync ? fxOff : 0);
+        double cNow = Clock(T), hostNow = cNow + (Sync ? fxOff + fxSlope * (cNow - fxC) : 0);
         double age = Math.Max(-200, Math.Min(hostNow - s.T, 3000));
         if (age > 0) ageEst = ageEst * 0.995 + age * 0.005;
         Snap b = Before(s);
@@ -803,7 +840,7 @@ class MainForm : Form
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
     Control view0, view1, view2, view3, viewSet;
-    Label predInfo;
+    Label predInfo, driftNow;
     Control[] views;
     // background / startup / saving
     NotifyIcon tray; ContextMenuStrip trayMenu; ToolStripMenuItem trayRbItem;
@@ -814,7 +851,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.0";
+    const string AppVersion = "2.1";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1055,6 +1092,26 @@ class MainForm : Form
             bars[SKey[i]] = tb; vals[SKey[i]] = v;
             gNet.Controls.Add(row);
         }
+        {
+            Panel row = new Panel { Width = W, Height = Px(36), Margin = new Padding(0, 0, 0, Px(4)) };
+            row.Controls.Add(new Label { Text = "Drift changes", AutoSize = false, Width = Px(105), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
+            ComboBox dc = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(215), Location = new Point(Px(105), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
+            dc.Items.AddRange(Sim.DriftModeNames);
+            dc.SelectedIndex = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, sim.DriftMode));
+            dc.SelectedIndexChanged += (s2, e2) => { sim.DriftMode = dc.SelectedIndex; SaveSettings(); };
+            row.Controls.Add(dc);
+            gNet.Controls.Add(row);
+            Panel row2 = new Panel { Width = W, Height = Px(36), Margin = new Padding(0, 0, 0, Px(4)) };
+            row2.Controls.Add(new Label { Text = "Direction", AutoSize = false, Width = Px(105), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
+            ComboBox dd = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(215), Location = new Point(Px(105), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
+            dd.Items.AddRange(Sim.DriftDirNames);
+            dd.SelectedIndex = Math.Max(0, Math.Min(Sim.DriftDirNames.Length - 1, sim.DriftDir));
+            dd.SelectedIndexChanged += (s2, e2) => { sim.DriftDir = dd.SelectedIndex; SaveSettings(); };
+            row2.Controls.Add(dd);
+            gNet.Controls.Add(row2);
+            driftNow = Note("", W); driftNow.Margin = new Padding(0, 0, 0, Px(4));
+            gNet.Controls.Add(driftNow);
+        }
         side.Controls.Add(gNet);
 
         // fixes for the desync sim
@@ -1288,6 +1345,8 @@ class MainForm : Form
                 if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = iv == 5 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(4, iv)); continue; } // version 1.7
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
+                if (k == "driftdir" && int.TryParse(v, out iv)) { sim.DriftDir = Math.Max(0, Math.Min(2, iv)); continue; }
+                if (k == "driftmode" && int.TryParse(v, out iv)) { sim.DriftMode = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, iv)); continue; }
                 if (k == "dist" && int.TryParse(v, out iv)) { sim.Dist = Math.Max(0, Math.Min(Sim.DistNames.Length - 1, iv)); continue; }
                 if (k == "segflip" && int.TryParse(v, out iv)) { sim.Flip = Math.Max(0, Math.Min(Sim.FlipNames.Length - 1, iv)); continue; }
                 if (k == "segspeed" && int.TryParse(v, out iv)) { sim.SegSpeed = Math.Max(0, Math.Min(Sim.SegSpeeds.Length - 1, iv)); continue; }
@@ -1322,6 +1381,8 @@ class MainForm : Form
             lines.Add("segspeed=" + sim.SegSpeed);
             lines.Add("segflip=" + sim.Flip);
             lines.Add("dist=" + sim.Dist);
+            lines.Add("driftmode=" + sim.DriftMode);
+            lines.Add("driftdir=" + sim.DriftDir);
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
@@ -1721,6 +1782,7 @@ class MainForm : Form
         nAvg.Text = Math.Round(na) + " ms"; nP95.Text = "worst 5%: " + Math.Round(n[(int)(n.Count * 0.95)]) + " ms";
         fAvg.Text = Math.Round(fa) + " ms"; fP95.Text = "worst 5%: " + Math.Round(f[(int)(f.Count * 0.95)]) + " ms";
         gain.Text = Math.Round(g * 100) + "%";
+        if (driftNow != null) driftNow.Text = sim.DriftMode == 0 ? "" : "Random drift right now: " + sim.CurDrift.ToString("+0;-0;0", CultureInfo.InvariantCulture) + " ms/s (new value " + Sim.DriftModeNames[sim.DriftMode].ToLower() + ")";
         if (predInfo != null)
         {
             if (!sim.Pred) predInfo.Text = "Prediction is off.";

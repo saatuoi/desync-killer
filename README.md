@@ -19,6 +19,10 @@ It does two things:
 | **Settings** | Start with Windows, run hidden in the system tray, watch your connection in the background with notifications for packet-loss bursts, and save logs. |
 | **About** | Version, links to follow my work, and the source code. |
 
+## Clock drift
+
+Under **Network**, **Drift changes** can give the client's clock a new random drift (up to 60 ms per second) every 100 ms, 1 s or 5 s, and **Direction** picks whether it runs fast (ahead), slow (behind) or both. Clock sync measures both the offset and how fast the clocks drift apart, so it keeps up.
+
 ## Build and run (Windows 10 / 11)
 
 No downloads or installs are needed. It uses the C# compiler that ships with Windows (.NET Framework 4).
