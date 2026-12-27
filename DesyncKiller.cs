@@ -13,6 +13,7 @@ using System.IO;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Reflection;
@@ -20,7 +21,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.8.0.0")]
+[assembly: AssemblyVersion("2.9.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -68,6 +69,7 @@ class Sim
     // prediction methods: 0 sine wave, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 average speed, 6 adaptive (blend of 0-5)
     public const int NM = 6, ADAPTIVE = 6;
     public int PredMode = ADAPTIVE;
+    public static volatile bool MultiCore = true; // split the Shape match cycle search across all cores
     public static readonly string[] PredNames = { "Sine wave", "Velocity + acceleration", "Damped", "Jerk-aware", "Shape match (any wave)", "Average speed (last 100 ms)", "Adaptive (best of all)" };
     public static readonly string[] ShortNames = { "Sine", "Vel+acc", "Damped", "Jerk", "Shape", "Average" };
     public readonly double[] Err = new double[NM]; // recent error of each method, ms of motion
@@ -316,13 +318,15 @@ class Sim
         int minL = 30, maxL = Math.Min(330, n / 2); // cycles from 0.3 s to 3.3 s
         if (maxL <= minL) return;
         double[] r = new double[maxL + 2]; double best = 0;
-        for (int L = minL; L <= maxL; L++)
+        Action<int> lag = L =>
         {
             double num = 0, e1 = 0, e2 = 0;
             for (int i = L; i < n; i++) { num += d[i] * d[i - L]; e1 += d[i] * d[i]; e2 += d[i - L] * d[i - L]; }
             r[L] = num / Math.Sqrt(e1 * e2 + 1e-300);
-            if (r[L] > best) best = r[L];
-        }
+        };
+        if (MultiCore) Parallel.For(minL, maxL + 1, lag); // each cycle length is tested on whichever core is free
+        else for (int L = minL; L <= maxL; L++) lag(L);
+        for (int L = minL; L <= maxL; L++) if (r[L] > best) best = r[L];
         // a real cycle first drops out of step (half a cycle later) before it lines up again
         int dip = 0;
         for (int L = minL; L <= maxL; L++) if (r[L] < 0.2) { dip = L; break; }
@@ -894,7 +898,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.8";
+    const string AppVersion = "2.9";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -973,6 +977,8 @@ class MainForm : Form
         timer.Tick += Tick;
         timer.Start();
         CreateTray();
+        simThread = new Thread(SimLoop) { IsBackground = true, Name = "Desync Killer simulation" };
+        simThread.Start();
         if (Program.Background && setBgMonitor) StartRB(rbHost.Text.Trim(), 4);
     }
 
@@ -1191,8 +1197,8 @@ class MainForm : Form
                     return c;
                 };
                 pick("Method", Sim.PredNames, sim.PredMode, v => { sim.PredMode = v; });
-                pick("Movement", Sim.MoveNames, sim.Move, v => { sim.Move = v; sim.Reset(); acc = 0; });
-                pick("Saatuoi wave", Sim.SegSpeeds, sim.SegSpeed, v => { sim.SegSpeed = v; sim.Reset(); acc = 0; });
+                pick("Movement", Sim.MoveNames, sim.Move, v => { lock (simLock) { sim.Move = v; sim.Reset(); acc = 0; } });
+                pick("Saatuoi wave", Sim.SegSpeeds, sim.SegSpeed, v => { lock (simLock) { sim.SegSpeed = v; sim.Reset(); acc = 0; } });
                 pick("Flip", Sim.FlipNames, sim.Flip, v => { sim.Flip = v; });
                 pick("Distortion", Sim.DistNames, sim.Dist, v => { sim.Dist = v; });
                 predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
@@ -1218,7 +1224,7 @@ class MainForm : Form
                 Label nl = new Label { Text = "Copies per packet", AutoSize = false, Width = Px(125), Height = Px(30), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft };
                 TrackBar ct = new TrackBar { Minimum = 2, Maximum = 16000, LargeChange = 100, Value = Math.Max(2, Math.Min(16000, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(180), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
                 Label cv = new Label { Text = "x" + ct.Value, AutoSize = false, Width = Px(60), Height = Px(30), Location = new Point(Px(310), Px(3)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
-                ct.ValueChanged += (s2, e2) => { mvs.Copies = ct.Value; cv.Text = "x" + ct.Value; if (!loading) SaveSettings(); };
+                ct.ValueChanged += (s2, e2) => { lock (simLock) mvs.Copies = ct.Value; cv.Text = "x" + ct.Value; if (!loading) SaveSettings(); };
                 row.Controls.Add(nl); row.Controls.Add(ct); row.Controls.Add(cv);
                 gFix1.Controls.Add(row);
             }
@@ -1238,7 +1244,7 @@ class MainForm : Form
         pauseBtn = Btn("Pause");
         pauseBtn.Click += (s, e) => { paused = !paused; pauseBtn.Text = paused ? "Resume" : "Pause"; lastMs = sw.Elapsed.TotalMilliseconds; };
         Button reset = Btn("Reset");
-        reset.Click += (s, e) => { if (mode == 1) mvs.Reset(); else sim.Reset(); acc = 0; };
+        reset.Click += (s, e) => ResetSim(false);
         acts.Controls.Add(all); acts.Controls.Add(pauseBtn); acts.Controls.Add(reset);
         gActs.Controls.Add(acts);
         side.Controls.Add(gActs);
@@ -1399,6 +1405,7 @@ class MainForm : Form
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
                 if (k == "overclock") { overclock = on; continue; }
+                if (k == "multicore") { Sim.MultiCore = on; continue; }
                 if (k == "driftdir" && int.TryParse(v, out iv)) { sim.DriftDir = Math.Max(0, Math.Min(2, iv)); continue; }
                 if (k == "driftmode" && int.TryParse(v, out iv)) { sim.DriftMode = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, iv)); continue; }
                 if (k == "dist" && int.TryParse(v, out iv)) { sim.Dist = Math.Max(0, Math.Min(Sim.DistNames.Length - 1, iv)); continue; }
@@ -1438,6 +1445,7 @@ class MainForm : Form
             lines.Add("driftmode=" + sim.DriftMode);
             lines.Add("driftdir=" + sim.DriftDir);
             lines.Add("overclock=" + (overclock ? "1" : "0"));
+            lines.Add("multicore=" + (Sim.MultiCore ? "1" : "0"));
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
@@ -1503,6 +1511,39 @@ class MainForm : Form
     }
 
     // ---------- loop ----------
+    // ---------- multicore: the simulation runs on its own thread, so the window and the simulation use different cores ----------
+    readonly object simLock = new object();
+    Thread simThread; volatile bool stopSim, simActive; volatile int simMode;
+
+    void SimLoop()
+    {
+        Stopwatch w = Stopwatch.StartNew();
+        double last = 0, acc2 = 0, frameAcc = 0;
+        while (!stopSim)
+        {
+            double now = w.Elapsed.TotalMilliseconds, dt = Math.Min(now - last, 50);
+            last = now;
+            if (Sim.MultiCore && simActive && !paused)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                lock (simLock)
+                {
+                    acc2 += dt; frameAcc += dt;
+                    while (acc2 >= 2) { if (simMode == 0) sim.Step(2); else mvs.Step(2); acc2 -= 2; }
+                    if (frameAcc >= 16) { if (simMode == 0) sim.Frame(frameAcc); else mvs.Frame(frameAcc); frameAcc = 0; }
+                }
+                Interlocked.Add(ref simTicks, Stopwatch.GetTimestamp() - t0);
+            }
+            else { acc2 = 0; frameAcc = 0; }
+            Thread.Sleep(1);
+        }
+    }
+
+    void ResetSim(bool both)
+    {
+        lock (simLock) { if (both || mode != 1) sim.Reset(); if (both || mode == 1) mvs.Reset(); acc = 0; }
+    }
+
     // ---------- CPU warning: how much of one core the simulation uses ----------
     long simTicks; double cpuWinStart = -1, simLoad; int highCount; double dismissedRate = -1;
     public static double CpuWarnPct = 40; // warn above this % of one CPU core
@@ -1512,9 +1553,10 @@ class MainForm : Form
     {
         if (cpuWinStart < 0) { cpuWinStart = now; simTicks = 0; return; }
         if (now - cpuWinStart < 1000) return;
-        simLoad = 100.0 * simTicks / Stopwatch.Frequency * 1000 / (now - cpuWinStart);
-        cpuWinStart = now; simTicks = 0;
-        if (cpuNow != null) cpuNow.Text = "Simulation CPU: " + simLoad.ToString("0", CultureInfo.InvariantCulture) + "% of one core" + (simLoad > CpuWarnPct ? "  (high)" : "");
+        simLoad = 100.0 * Interlocked.Exchange(ref simTicks, 0) / Stopwatch.Frequency * 1000 / (now - cpuWinStart);
+        cpuWinStart = now;
+        if (cpuNow != null) cpuNow.Text = "Simulation CPU: " + simLoad.ToString("0", CultureInfo.InvariantCulture) + "% of one core" + (simLoad > CpuWarnPct ? "  (high)" : "")
+            + (Sim.MultiCore ? "  |  multicore on: " + Environment.ProcessorCount + " cores" : "  |  single core");
         if ((mode == 0 || mode == 1) && !paused && simLoad > CpuWarnPct) highCount++; else highCount = 0;
         if (highCount >= 2 && sim.Rate != dismissedRate && (cpuWarn == null || !cpuWarn.Visible)) ShowCpuWarning();
     }
@@ -1548,17 +1590,18 @@ class MainForm : Form
         double dt = Math.Min(now - lastMs, 50);
         lastMs = now;
         if (++trayTick % 60 == 0) UpdateTray();
+        simActive = Visible && (mode == 0 || mode == 1); simMode = mode;
         if (!Visible) return; // hidden in the tray: only the connection watcher runs
         CheckCpu(now);
         if (mode == 0)
         {
-            if (!paused)
+            if (!paused && !Sim.MultiCore) // single-core mode: simulate here, on the window's thread
             {
-                long t0 = sw.ElapsedTicks;
+                long t0 = Stopwatch.GetTimestamp();
                 acc += dt;
                 while (acc >= 2) { sim.Step(2); acc -= 2; }
                 sim.Frame(dt);
-                simTicks += sw.ElapsedTicks - t0;
+                simTicks += Stopwatch.GetTimestamp() - t0;
             }
             track.Invalidate(); chart.Invalidate();
             if (++statTick % 25 == 0) UpdateStats();
@@ -1566,13 +1609,13 @@ class MainForm : Form
         else if (mode == 1)
         {
             PollKeys();
-            if (!paused)
+            if (!paused && !Sim.MultiCore) // single-core mode: simulate here, on the window's thread
             {
-                long t0 = sw.ElapsedTicks;
+                long t0 = Stopwatch.GetTimestamp();
                 acc += dt;
                 while (acc >= 2) { mvs.Step(2); acc -= 2; }
                 mvs.Frame(dt);
-                simTicks += sw.ElapsedTicks - t0;
+                simTicks += Stopwatch.GetTimestamp() - t0;
             }
             arena.Invalidate();
             if (++statTick % 25 == 0) UpdateMvsStats();
@@ -1613,7 +1656,8 @@ class MainForm : Form
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
-    void UpdateMvsStats()
+    void UpdateMvsStats() { lock (simLock) UpdateMvsStatsNow(); }
+    void UpdateMvsStatsNow()
     {
         double big = 0; foreach (double[] p in mvs.Pulls) big = Math.Max(big, p[1]);
         double mins = Math.Max(0.1, Math.Min(60000, mvs.T) / 60000);
@@ -1630,7 +1674,8 @@ class MainForm : Form
         else mvHead.Text = "Smooth: the server agrees with where you think you are.";
     }
 
-    void PaintArena(object sender, PaintEventArgs e)
+    void PaintArena(object sender, PaintEventArgs e) { lock (simLock) PaintArenaNow(sender, e); }
+    void PaintArenaNow(object sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1871,7 +1916,8 @@ class MainForm : Form
         }
     }
 
-    void UpdateStats()
+    void UpdateStats() { lock (simLock) UpdateStatsNow(); }
+    void UpdateStatsNow()
     {
         List<double> n = new List<double>(), f = new List<double>();
         foreach (Sample s in sim.Samples) if (s.T > sim.T - 10000) { n.Add(s.N); f.Add(s.F); }
@@ -1903,7 +1949,8 @@ class MainForm : Form
     static double Avg(List<double> a) { double t = 0; foreach (double v in a) t += v; return t / a.Count; }
 
     // ---------- drawing ----------
-    void PaintTrack(object sender, PaintEventArgs e)
+    void PaintTrack(object sender, PaintEventArgs e) { lock (simLock) PaintTrackNow(sender, e); }
+    void PaintTrackNow(object sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1952,7 +1999,8 @@ class MainForm : Form
         }
     }
 
-    void PaintChart(object sender, PaintEventArgs e)
+    void PaintChart(object sender, PaintEventArgs e) { lock (simLock) PaintChartNow(sender, e); }
+    void PaintChartNow(object sender, PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -2034,7 +2082,7 @@ class MainForm : Form
             }
             return;
         }
-        rb.Running = false;
+        rb.Running = false; stopSim = true;
         if (tray != null) { tray.Visible = false; tray.Dispose(); }
         base.OnFormClosing(e);
     }
@@ -2125,6 +2173,8 @@ class MainForm : Form
         opt("Watch my connection as soon as it starts with Windows", "Runs a Rubber-band check until you stop it: 1 ping per second, very light on your PC and network.", setBgMonitor, on => setBgMonitor = on);
         opt("Keep running in the tray when I close the window", "Close the window and it keeps watching. Right-click the tray icon and choose Exit to quit.", setCloseToTray, on => setCloseToTray = on);
         opt("Notify me when packet loss bursts happen", "A Windows notification, at most once every 2 minutes, so you know when your connection caused a rubber-band.", setNotify, on => setNotify = on);
+        v.Controls.Add(new Label { Text = "Performance", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(16), 0, 0) });
+        opt("Use multiple CPU cores", "Runs the simulation on its own core, separate from the window, and splits Shape match's cycle search across every core (" + Environment.ProcessorCount + " on this PC). Keeps the window smooth at high send rates.", Sim.MultiCore, on => { Sim.MultiCore = on; acc = 0; });
         v.Controls.Add(new Label { Text = "Saving", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(16), 0, 0) });
         opt("Save every connection check to a log file", "One CSV file per day in Documents\\Desync Killer, which opens in Excel. Your slider and fix settings are always saved automatically.", setLog, on => setLog = on);
         Button open = Btn("Open saved logs folder");

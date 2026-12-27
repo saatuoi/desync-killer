@@ -21,7 +21,7 @@ It does two things:
 
 ## Clock drift
 
-The **Send rate** goes up to 8000 Hz, or 32,000 Hz with **Overclock** ticked (shown in red). A live meter shows how much CPU the simulation uses, with a warning screen if it gets too high. Under **Network**, **Drift changes** can give the client's clock a new random drift (up to 60 ms per second) every 100 ms, 1 s or 5 s, and **Direction** picks whether it runs fast (ahead), slow (behind) or both. Clock sync measures both the offset and how fast the clocks drift apart, so it keeps up.
+The **Send rate** goes up to 8000 Hz, or 32,000 Hz with **Overclock** ticked (shown in red). A live meter shows how much CPU the simulation uses, with a warning screen if it gets too high. With **Use multiple CPU cores** (Settings, on by default) the simulation runs on its own core, separate from the window, and Shape match's cycle search is split across every core. Under **Network**, **Drift changes** can give the client's clock a new random drift (up to 60 ms per second) every 100 ms, 1 s or 5 s, and **Direction** picks whether it runs fast (ahead), slow (behind) or both. Clock sync measures both the offset and how fast the clocks drift apart, so it keeps up.
 
 ## Build and run (Windows 10 / 11)
 
