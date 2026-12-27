@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.7.0.0")]
+[assembly: AssemblyVersion("2.8.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -845,7 +845,7 @@ class MainForm : Form
     static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
     static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
     static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
-    static readonly int[] SMax = { 1500, 500, 30, 16000, 2000, 50 };
+    static readonly int[] SMax = { 1500, 500, 30, 32000, 2000, 50 };
     static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
 
     static readonly string[] FKey = { "sync", "stale", "pred", "red", "smooth" };
@@ -883,7 +883,7 @@ class MainForm : Form
     readonly RBCheck rb = new RBCheck();
     Control view0, view1, view2, view3, viewSet;
     Label predInfo, driftNow;
-    bool overclock; // unlocks send rates above 8000 Hz
+    bool overclock; // unlocks send rates above 8000 Hz, up to 32,000 Hz
     Control[] views;
     // background / startup / saving
     NotifyIcon tray; ContextMenuStrip trayMenu; ToolStripMenuItem trayRbItem;
@@ -894,7 +894,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.7";
+    const string AppVersion = "2.8";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1137,7 +1137,7 @@ class MainForm : Form
             bars[SKey[i]] = tb; vals[SKey[i]] = v;
             gNet.Controls.Add(row);
         }
-        CheckBox oc = new CheckBox { Text = "Overclock: send rate up to 16,000 Hz", Checked = overclock, AutoSize = true, ForeColor = RedC, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Margin = new Padding(Px(2), Px(2), 0, Px(8)), Cursor = Cursors.Hand };
+        CheckBox oc = new CheckBox { Text = "Overclock: send rate up to 32,000 Hz", Checked = overclock, AutoSize = true, ForeColor = RedC, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Margin = new Padding(Px(2), Px(2), 0, Px(8)), Cursor = Cursors.Hand };
         oc.CheckedChanged += (s2, e2) => { overclock = oc.Checked; SyncUI(); SaveSettings(); };
         gNet.Controls.Add(oc);
         {
@@ -1356,7 +1356,7 @@ class MainForm : Form
         loading = true;
         for (int i = 0; i < SKey.Length; i++)
         {
-            int mx = SKey[i] == "rate" ? (overclock ? 16000 : 8000) : SMax[i];
+            int mx = SKey[i] == "rate" ? (overclock ? 32000 : 8000) : SMax[i];
             if (SKey[i] == "rate") bars["rate"].Maximum = mx;
             double v = Math.Max(SMin[i], Math.Min(mx, GetVal(SKey[i])));
             SetVal(SKey[i], v);

@@ -60,7 +60,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     <h2>Network</h2>
     <div class="presets" id="presets"></div>
     <div id="sliders"></div>
-    <label style="display:flex;gap:10px;align-items:center;min-height:44px;color:var(--red);font-weight:700;font-size:15px"><input type="checkbox" id="oc" style="width:20px;height:20px;accent-color:#e4002b"> Overclock: send rate up to 16,000 Hz</label>
+    <label style="display:flex;gap:10px;align-items:center;min-height:44px;color:var(--red);font-weight:700;font-size:15px"><input type="checkbox" id="oc" style="width:20px;height:20px;accent-color:#e4002b"> Overclock: send rate up to 32,000 Hz</label>
     <label class="sl"><span>Drift changes</span><select id="pdrift" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Never (use the slider)</option><option value="1">Every 100 ms</option><option value="2">Every 1 s</option><option value="3">Every 5 s</option></select></label>
     <label class="sl"><span>Direction</span><select id="pdriftdir" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Both ways</option><option value="1">Ahead only (clock runs fast)</option><option value="2">Behind only (clock runs slow)</option></select></label>
     <p class="pinfo" id="driftnow"></p>
@@ -193,7 +193,7 @@ $('fixes').innerHTML=FX.map(f=>`<label class="fix"><input type="checkbox" id="f-
 $('explain').innerHTML=EX.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
 
 function syncUI(){
- $('s-rate').max=PM.oc?16000:8000;if(!PM.oc&&P.rate>8000)P.rate=8000; // overclock unlocks up to 16,000 Hz
+ $('s-rate').max=PM.oc?32000:8000;if(!PM.oc&&P.rate>8000)P.rate=8000; // overclock unlocks up to 32,000 Hz
  for(const s of SL){$('s-'+s.k).value=P[s.k];$('o-'+s.k).textContent=P[s.k]+' '+s.u}
  $('o-rate').style.color=P.rate>8000?'var(--red)':''; $('oc').checked=!!PM.oc;
  for(const f of FX)$('f-'+f.k).checked=M[f.k];
