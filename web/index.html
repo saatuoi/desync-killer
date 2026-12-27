@@ -152,7 +152,7 @@ const SL=[
  {k:'lat',n:'Latency',u:'ms',min:0,max:1500,st:1},
  {k:'jit',n:'Jitter',u:'ms',min:0,max:500,st:1},
  {k:'loss',n:'Packet loss',u:'%',min:0,max:30,st:0.5},
- {k:'rate',n:'Send rate',u:'Hz',min:5,max:500,st:1},
+ {k:'rate',n:'Send rate',u:'Hz',min:5,max:1600,st:1},
  {k:'off',n:'Clock offset',u:'ms',min:-2000,max:2000,st:5},
  {k:'drift',n:'Clock drift',u:'ms/s',min:0,max:50,st:0.5}];
 const FX=[
@@ -297,7 +297,8 @@ function stepCustom(h){ // shapes can last just 0.1 ms, so move in steps much sh
  curA=(curW-w0)/h;
 }
 function fitWave(s){ // sine: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
- const win=recv.filter(r=>r.t<=s.t&&r.t>s.t-2000);s.wave=false;
+ let i0=recv.length;while(i0>0&&recv[i0-1].t>s.t-2000)i0--; // only look back 2 s
+ const win=recv.slice(i0).filter(r=>r.t<=s.t);s.wave=false;
  if(win.length<6)return;
  const vm=win.reduce((a,r)=>a+r.w,0)/win.length;let num=0,den=0;
  for(let i=1;i<win.length;i++){const p=win[i-1],r=win[i];if(r.t-p.t>0.5){const j=(r.a-p.a)/(r.t-p.t),d=(r.w+p.w)/2-vm;num+=j*d;den+=d*d}}
@@ -390,12 +391,12 @@ function onFixed(snaps){
   }
  }
 }
-function hostSend(){
- const s={seq:++seq,t,th,w:hostW(),a:hostA()};
+function hostSend(sentAt){ // stamped with its exact send time: at high rates several go out within one 2 ms step
+ const s={seq:++seq,t:sentAt,th:th-hostW()*(t-sentAt),w:hostW(),a:hostA()};
  hist.unshift(s);hist.length=Math.min(hist.length,3);
  const snaps=hist.slice();
  if(lost())return;
- at(t+delay(),()=>{nv.th=snaps[0].th;nv.ok=true;onFixed(snaps)});
+ at(sentAt+delay(),()=>{nv.th=snaps[0].th;nv.ok=true;onFixed(snaps)});
 }
 function ping(){
  const c1=clientClock(t);
@@ -434,7 +435,7 @@ function step(h){
   }
   const nw=curW+(target-curW)*(1-Math.exp(-h/tau));curA=(nw-curW)/h;curW=nw;th+=curW*h;
  }
- while(t>=nextSend){hostSend();nextSend+=1000/P.rate}
+ while(t>=nextSend){hostSend(nextSend);nextSend+=1000/P.rate}
  while(t>=nextPing){ping();nextPing+=500}
  while(ev.length&&ev[0].when<=t)ev.shift().fn();
 }

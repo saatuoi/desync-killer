@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.4.0.0")]
+[assembly: AssemblyVersion("2.5.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -358,14 +358,15 @@ class Sim
     // sine fit: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
     void FitWave(Snap s)
     {
-        double vm = 0; int n = 0;
-        foreach (Snap r in recv) if (r.T <= s.T && r.T > s.T - 2000) { vm += r.W; n++; }
+        double vm = 0; int n = 0, first = recv.Count;
+        for (int i = recv.Count - 1; i >= 0 && recv[i].T > s.T - 2000; i--) { if (recv[i].T <= s.T) { vm += recv[i].W; n++; } first = i; }
         s.Wave = false;
         if (n < 6) return;
         vm /= n;
         double num = 0, den = 0; Snap prev = null;
-        foreach (Snap r in recv)
+        for (int ri = first; ri < recv.Count; ri++)
         {
+            Snap r = recv[ri];
             if (r.T <= s.T && r.T > s.T - 2000)
             {
                 if (prev != null && r.T - prev.T > 0.5)
@@ -435,14 +436,15 @@ class Sim
         }
     }
 
-    void HostSend()
+    // at very high send rates several updates go out within one 2 ms step, so each is stamped with its exact send time
+    void HostSend(double at)
     {
-        Snap s = new Snap { Seq = ++seq, T = T, Th = Th, W = HostW(), A = HostA() };
+        Snap s = new Snap { Seq = ++seq, T = at, Th = Th - HostW() * (T - at), W = HostW(), A = HostA() };
         hist.Insert(0, s);
         if (hist.Count > 3) hist.RemoveAt(3);
         List<Snap> snaps = new List<Snap>(hist);
         if (Lost()) return;
-        At(T + Delay(), () => { NvTh = snaps[0].Th; NvOk = true; OnFixed(snaps); });
+        At(at + Delay(), () => { NvTh = snaps[0].Th; NvOk = true; OnFixed(snaps); });
     }
 
     void DoPing()
@@ -527,7 +529,7 @@ class Sim
             curA = (nw - curW) / h; curW = nw;
             Th += curW * h;
         }
-        while (T >= nextSend) { HostSend(); nextSend += 1000 / Rate; }
+        while (T >= nextSend) { HostSend(nextSend); nextSend += 1000 / Rate; }
         while (T >= nextPing) { DoPing(); nextPing += 500; }
         while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
     }
@@ -809,7 +811,7 @@ class MainForm : Form
     static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
     static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
     static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
-    static readonly int[] SMax = { 1500, 500, 30, 500, 2000, 50 };
+    static readonly int[] SMax = { 1500, 500, 30, 1600, 2000, 50 };
     static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
 
     static readonly string[] FKey = { "sync", "stale", "pred", "red", "smooth" };
@@ -857,7 +859,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.4";
+    const string AppVersion = "2.5";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1172,7 +1174,7 @@ class MainForm : Form
             {
                 Panel row = new Panel { Width = W - Px(20), Height = Px(36), Margin = new Padding(Px(18), 0, 0, Px(4)) };
                 Label nl = new Label { Text = "Copies per packet", AutoSize = false, Width = Px(125), Height = Px(30), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft };
-                TrackBar ct = new TrackBar { Minimum = 2, Maximum = 9000, LargeChange = 100, Value = Math.Max(2, Math.Min(9000, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(180), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
+                TrackBar ct = new TrackBar { Minimum = 2, Maximum = 16000, LargeChange = 100, Value = Math.Max(2, Math.Min(16000, mvs.Copies)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(180), Height = Px(30), Location = new Point(Px(125), Px(3)), BackColor = BG };
                 Label cv = new Label { Text = "x" + ct.Value, AutoSize = false, Width = Px(60), Height = Px(30), Location = new Point(Px(310), Px(3)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
                 ct.ValueChanged += (s2, e2) => { mvs.Copies = ct.Value; cv.Text = "x" + ct.Value; if (!loading) SaveSettings(); };
                 row.Controls.Add(nl); row.Controls.Add(ct); row.Controls.Add(cv);
@@ -1339,7 +1341,7 @@ class MainForm : Form
                 if (k == "rbhost") { LoadedRbHost = v; continue; }
                 if (Array.IndexOf(MKey, k) >= 0) { SetMFix(k, v == "1"); continue; }
                 int iv;
-                if (k == "copies" && int.TryParse(v, out iv)) { mvs.Copies = Math.Max(2, Math.Min(9000, iv)); continue; }
+                if (k == "copies" && int.TryParse(v, out iv)) { mvs.Copies = Math.Max(2, Math.Min(16000, iv)); continue; }
                 if (k == "rbdur" && int.TryParse(v, out iv)) { loadedRbDur = iv; continue; }
                 bool on = v == "1";
                 if (k == "starthidden") { setStartHidden = on; continue; }
