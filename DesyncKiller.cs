@@ -20,10 +20,42 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.6.0.0")]
+[assembly: AssemblyVersion("2.7.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
-class Ev { public double When; public Action Fn; }
+class Ev { public double When; public Action Fn; public long N; }
+
+// packets in flight, soonest first: a binary heap, so adding one stays fast even with thousands in flight
+class EvQueue
+{
+    readonly List<Ev> h = new List<Ev>(); long n;
+    public int Count { get { return h.Count; } }
+    static bool Less(Ev a, Ev b) { return a.When < b.When || (a.When == b.When && a.N < b.N); }
+    public void Add(double when, Action fn)
+    {
+        h.Add(new Ev { When = when, Fn = fn, N = n++ });
+        int i = h.Count - 1;
+        while (i > 0) { int p = (i - 1) / 2; if (!Less(h[i], h[p])) break; Ev t = h[i]; h[i] = h[p]; h[p] = t; i = p; }
+    }
+    public double NextWhen { get { return h[0].When; } }
+    public Ev Pop()
+    {
+        Ev top = h[0]; Ev last = h[h.Count - 1]; h.RemoveAt(h.Count - 1);
+        if (h.Count > 0)
+        {
+            h[0] = last; int i = 0;
+            while (true)
+            {
+                int l = 2 * i + 1, r = l + 1, m = i;
+                if (l < h.Count && Less(h[l], h[m])) m = l;
+                if (r < h.Count && Less(h[r], h[m])) m = r;
+                if (m == i) break;
+                Ev t = h[i]; h[i] = h[m]; h[m] = t; i = m;
+            }
+        }
+        return top;
+    }
+}
 class Sample { public double T, N, F; }
 class PingS { public double Rtt, Off, C; }
 
@@ -53,7 +85,7 @@ class Sim
 
     readonly Random rng = new Random();
     public double T, Th;
-    List<Ev> ev; int seq; List<Snap> hist; double nextSend, nextPing;
+    EvQueue ev; int seq; List<Snap> hist; double nextSend, nextPing;
     public double NvTh; public bool NvOk;
     public Snap Latest; double fxOff, fxC, fxSlope; List<PingS> pings; double corr; double? lastTarget;
     public double Disp; public List<double> Jumps; public List<Sample> Samples;
@@ -77,7 +109,7 @@ class Sim
 
     public void Reset()
     {
-        T = 0; Th = 0; ev = new List<Ev>(); seq = 0; hist = new List<Snap>(); nextSend = 0; nextPing = 0;
+        T = 0; Th = 0; ev = new EvQueue(); seq = 0; hist = new List<Snap>(); nextSend = 0; nextPing = 0;
         NvTh = 0; NvOk = false; Latest = null; fxOff = 0; pings = new List<PingS>(); corr = 0; lastTarget = null;
         Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
         recv = new List<Snap>(); ageEst = 100; for (int i = 0; i < NM; i++) Err[i] = 0;
@@ -209,12 +241,7 @@ class Sim
         return Math.Max(0.5, Lat + Math.Abs(g) * Jit);
     }
     public bool Lost() { return rng.NextDouble() * 100 < Loss; }
-    void At(double when, Action fn)
-    {
-        int i = ev.Count;
-        while (i > 0 && ev[i - 1].When > when) i--;
-        ev.Insert(i, new Ev { When = when, Fn = fn });
-    }
+    void At(double when, Action fn) { ev.Add(when, fn); }
 
     // where snapshot s says the marker will be, age ms later; p is the snapshot before s
     public double Predict(int m, Snap s, Snap p, double age)
@@ -386,8 +413,13 @@ class Sim
 
     Snap Before(Snap s)
     {
-        int i = recv.IndexOf(s);
-        return i > 0 ? recv[i - 1] : null;
+        for (int i = recv.Count - 1; i >= 0 && i >= recv.Count - 8; i--)
+        {
+            if (recv[i] == s) return i > 0 ? recv[i - 1] : null;
+            if (recv[i].Seq < s.Seq) return recv[i];
+        }
+        int k = recv.IndexOf(s);
+        return k > 0 ? recv[k - 1] : null;
     }
 
     // score every method: predict from an older update to the newest one, about as far ahead as we really predict
@@ -420,6 +452,13 @@ class Sim
             Snap s = snaps[i];
             if (Stale && Latest != null && s.Seq <= Latest.Seq) continue;
             Latest = s;
+            // at very high send rates, keep at most one update per 2 ms in the history (the fits don't need more)
+            if (recv.Count > 0 && s.Seq > recv[recv.Count - 1].Seq && s.T - recv[recv.Count - 1].T < 2)
+            {
+                Snap lr = recv[recv.Count - 1];
+                s.Wave = lr.Wave; s.Vm = lr.Vm; s.K2 = lr.K2; // reuse the latest sine fit
+                continue;
+            }
             if (!recv.Exists(x => x.Seq == s.Seq))
             {
                 int k = recv.Count;
@@ -531,7 +570,7 @@ class Sim
         }
         while (T >= nextSend) { HostSend(nextSend); nextSend += 1000 / Rate; }
         while (T >= nextPing) { DoPing(); nextPing += 500; }
-        while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
+        while (ev.Count > 0 && ev.NextWhen <= T) ev.Pop().Fn();
     }
 
     double? FixedTarget()
@@ -589,7 +628,7 @@ class MvS
     public const double AW = 800, AH = 500, Speed = 0.24; // arena units, units per ms
     const double InDt = 1000.0 / 60;
     readonly Sim p; readonly Random rng = new Random();
-    List<Ev> ev;
+    EvQueue ev;
     public double T;
     public double Cx, Cy, VisX, VisY;          // client predicted position + visual smoothing offset
     public double Sx, Sy; int sLast;           // server's authoritative copy of you
@@ -608,7 +647,7 @@ class MvS
 
     public void Reset()
     {
-        ev = new List<Ev>(); T = 0;
+        ev = new EvQueue(); T = 0;
         Cx = Sx = AW / 2; Cy = Sy = AH / 2; VisX = VisY = 0; sLast = 0;
         pending = new SortedDictionary<int, Inp>(); gapSince = -1;
         hist = new List<Inp>(); sent = new List<Inp>(); seq = 0; cliAck = -1;
@@ -616,12 +655,7 @@ class MvS
         Dropped = 0; Pulls = new List<double[]>(); Gaps = new List<double[]>(); FlashT = -1e9;
     }
 
-    void At(double when, Action fn)
-    {
-        int i = ev.Count;
-        while (i > 0 && ev[i - 1].When > when) i--;
-        ev.Insert(i, new Ev { When = when, Fn = fn });
-    }
+    void At(double when, Action fn) { ev.Add(when, fn); }
 
     static void Apply(ref double x, ref double y, Inp i)
     {
@@ -709,7 +743,7 @@ class MvS
         while (T >= nextIn) { InputTick(); nextIn += InDt; }
         ServerProcess();
         while (T >= nextState) { SendState(); nextState += 1000 / p.Rate; }
-        while (ev.Count > 0 && ev[0].When <= T) { Ev e = ev[0]; ev.RemoveAt(0); e.Fn(); }
+        while (ev.Count > 0 && ev.NextWhen <= T) ev.Pop().Fn();
     }
 
     public void Frame(double dt)
@@ -811,7 +845,7 @@ class MainForm : Form
     static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
     static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
     static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
-    static readonly int[] SMax = { 1500, 500, 30, 4000, 2000, 50 };
+    static readonly int[] SMax = { 1500, 500, 30, 16000, 2000, 50 };
     static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
 
     static readonly string[] FKey = { "sync", "stale", "pred", "red", "smooth" };
@@ -849,6 +883,7 @@ class MainForm : Form
     readonly RBCheck rb = new RBCheck();
     Control view0, view1, view2, view3, viewSet;
     Label predInfo, driftNow;
+    bool overclock; // unlocks send rates above 8000 Hz
     Control[] views;
     // background / startup / saving
     NotifyIcon tray; ContextMenuStrip trayMenu; ToolStripMenuItem trayRbItem;
@@ -859,7 +894,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.6";
+    const string AppVersion = "2.7";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1095,12 +1130,16 @@ class MainForm : Form
                 if (loading) return;
                 SetVal(SKey[idx], (double)tb.Value / SScale[idx]);
                 vals[SKey[idx]].Text = Fmt(GetVal(SKey[idx])) + " " + SUnit[idx];
+                if (SKey[idx] == "rate") vals["rate"].ForeColor = GetVal("rate") > 8000 ? RedC : Ink; // red = overclocked
                 SaveSettings();
             };
             row.Controls.Add(name); row.Controls.Add(tb); row.Controls.Add(v);
             bars[SKey[i]] = tb; vals[SKey[i]] = v;
             gNet.Controls.Add(row);
         }
+        CheckBox oc = new CheckBox { Text = "Overclock: send rate up to 16,000 Hz", Checked = overclock, AutoSize = true, ForeColor = RedC, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Margin = new Padding(Px(2), Px(2), 0, Px(8)), Cursor = Cursors.Hand };
+        oc.CheckedChanged += (s2, e2) => { overclock = oc.Checked; SyncUI(); SaveSettings(); };
+        gNet.Controls.Add(oc);
         {
             Panel row = new Panel { Width = W, Height = Px(36), Margin = new Padding(0, 0, 0, Px(4)) };
             row.Controls.Add(new Label { Text = "Drift changes", AutoSize = false, Width = Px(105), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
@@ -1317,10 +1356,13 @@ class MainForm : Form
         loading = true;
         for (int i = 0; i < SKey.Length; i++)
         {
-            double v = Math.Max(SMin[i], Math.Min(SMax[i], GetVal(SKey[i])));
+            int mx = SKey[i] == "rate" ? (overclock ? 16000 : 8000) : SMax[i];
+            if (SKey[i] == "rate") bars["rate"].Maximum = mx;
+            double v = Math.Max(SMin[i], Math.Min(mx, GetVal(SKey[i])));
             SetVal(SKey[i], v);
             bars[SKey[i]].Value = (int)Math.Round(v * SScale[i]);
             vals[SKey[i]].Text = Fmt(v) + " " + SUnit[i];
+            if (SKey[i] == "rate") vals["rate"].ForeColor = v > 8000 ? RedC : Ink; // red = overclocked
         }
         foreach (string k in FKey) checks[k].Checked = GetFix(k);
         foreach (string k in MKey) checks1[k].Checked = GetMFix(k);
@@ -1356,6 +1398,7 @@ class MainForm : Form
                 if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = iv == 5 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(4, iv)); continue; } // version 1.7
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
+                if (k == "overclock") { overclock = on; continue; }
                 if (k == "driftdir" && int.TryParse(v, out iv)) { sim.DriftDir = Math.Max(0, Math.Min(2, iv)); continue; }
                 if (k == "driftmode" && int.TryParse(v, out iv)) { sim.DriftMode = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, iv)); continue; }
                 if (k == "dist" && int.TryParse(v, out iv)) { sim.Dist = Math.Max(0, Math.Min(Sim.DistNames.Length - 1, iv)); continue; }
@@ -1394,6 +1437,7 @@ class MainForm : Form
             lines.Add("dist=" + sim.Dist);
             lines.Add("driftmode=" + sim.DriftMode);
             lines.Add("driftdir=" + sim.DriftDir);
+            lines.Add("overclock=" + (overclock ? "1" : "0"));
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }

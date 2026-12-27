@@ -60,6 +60,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     <h2>Network</h2>
     <div class="presets" id="presets"></div>
     <div id="sliders"></div>
+    <label style="display:flex;gap:10px;align-items:center;min-height:44px;color:var(--red);font-weight:700;font-size:15px"><input type="checkbox" id="oc" style="width:20px;height:20px;accent-color:#e4002b"> Overclock: send rate up to 16,000 Hz</label>
     <label class="sl"><span>Drift changes</span><select id="pdrift" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Never (use the slider)</option><option value="1">Every 100 ms</option><option value="2">Every 1 s</option><option value="3">Every 5 s</option></select></label>
     <label class="sl"><span>Direction</span><select id="pdriftdir" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Both ways</option><option value="1">Ahead only (clock runs fast)</option><option value="2">Behind only (clock runs slow)</option></select></label>
     <p class="pinfo" id="driftnow"></p>
@@ -160,7 +161,7 @@ const SL=[
  {k:'lat',n:'Latency',u:'ms',min:0,max:1500,st:1},
  {k:'jit',n:'Jitter',u:'ms',min:0,max:500,st:1},
  {k:'loss',n:'Packet loss',u:'%',min:0,max:30,st:0.5},
- {k:'rate',n:'Send rate',u:'Hz',min:5,max:4000,st:1},
+ {k:'rate',n:'Send rate',u:'Hz',min:5,max:8000,st:1},
  {k:'off',n:'Clock offset',u:'ms',min:-2000,max:2000,st:5},
  {k:'drift',n:'Clock drift',u:'ms/s',min:0,max:50,st:0.5}];
 const FX=[
@@ -192,7 +193,9 @@ $('fixes').innerHTML=FX.map(f=>`<label class="fix"><input type="checkbox" id="f-
 $('explain').innerHTML=EX.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
 
 function syncUI(){
+ $('s-rate').max=PM.oc?16000:8000;if(!PM.oc&&P.rate>8000)P.rate=8000; // overclock unlocks up to 16,000 Hz
  for(const s of SL){$('s-'+s.k).value=P[s.k];$('o-'+s.k).textContent=P[s.k]+' '+s.u}
+ $('o-rate').style.color=P.rate>8000?'var(--red)':''; $('oc').checked=!!PM.oc;
  for(const f of FX)$('f-'+f.k).checked=M[f.k];
  for(const b of $('presets').children){const p=PR[b.dataset.p];b.setAttribute('aria-pressed',String(p.lat==P.lat&&p.jit==P.jit&&p.loss==P.loss))}
 }
@@ -203,6 +206,7 @@ $('pmode').innerHTML=PNAMES.map((n,i)=>`<option value="${i}">${n}</option>`).joi
 $('pmove').innerHTML=MOVES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
 $('pseg').innerHTML=SEGSPEEDS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pseg').value=String(PM.seg||0);
 $('pflip').innerHTML=FLIPS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pflip').value=String(PM.flip||0);
+$('oc').addEventListener('change',e=>{PM.oc=e.target.checked;syncUI();save()});
 $('pdrift').value=String(PM.driftMode||0);$('pdriftdir').value=String(PM.driftDir||0);
 $('pdriftdir').addEventListener('change',e=>{PM.driftDir=+e.target.value;save()});
 $('pdrift').addEventListener('change',e=>{PM.driftMode=+e.target.value;save()});
@@ -371,7 +375,7 @@ function predict(m,s,p,age){
  let j=0;if(m===3&&p&&s.t-p.t>0.5)j=(s.a-p.a)/(s.t-p.t);
  return s.th+s.w*age+0.5*s.a*age*age+j*age**3/6;
 }
-const before=s=>{const i=recv.indexOf(s);return i>0?recv[i-1]:null};
+const before=s=>{for(let i=recv.length-1;i>=0&&i>=recv.length-8;i--){if(recv[i]===s)return i>0?recv[i-1]:null;if(recv[i].seq<s.seq)return recv[i]}const k=recv.indexOf(s);return k>0?recv[k-1]:null};
 function score(s){ // predict from an older update to this one, about as far ahead as we really predict
  let q=null,gap=1e9;
  for(let i=recv.length-1;i>=0;i--){const r=recv[i];if(r.t>=s.t)continue;const g=Math.abs(s.t-ageEst-r.t);if(g<gap){gap=g;q=r}if(r.t<s.t-ageEst-200)break}
@@ -384,12 +388,18 @@ const DRIFT_EVERY=[0,100,1000,5000];
 const clientClock=x=>x+P.off+driftAcc; // the client's clock, read now (x is always the current time)
 const delay=()=>{let g=Math.random()+Math.random()+Math.random();g=(g-1.5)/0.5;return Math.max(0.5,P.lat+Math.abs(g)*P.jit)};
 const lost=()=>Math.random()*100<P.loss;
-const at=(when,fn)=>{let i=ev.length;while(i>0&&ev[i-1].when>when)i--;ev.splice(i,0,{when,fn})};
+// packets in flight, soonest first: a binary heap, so adding one stays fast even with thousands in flight
+let evN=0;
+const evLess=(a,b)=>a.when<b.when||(a.when===b.when&&a.n<b.n);
+const at=(when,fn)=>{const e={when,fn,n:evN++};ev.push(e);let i=ev.length-1;while(i>0){const p=(i-1)>>1;if(!evLess(ev[i],ev[p]))break;[ev[i],ev[p]]=[ev[p],ev[i]];i=p}};
+function popEv(){const top=ev[0],last=ev.pop();if(ev.length){ev[0]=last;let i=0;for(;;){const l=2*i+1,r=l+1;let m=i;if(l<ev.length&&evLess(ev[l],ev[m]))m=l;if(r<ev.length&&evLess(ev[r],ev[m]))m=r;if(m===i)break;[ev[i],ev[m]]=[ev[m],ev[i]];i=m}}return top}
 
 function onFixed(snaps){
  for(const s of (M.red?snaps:snaps.slice(0,1)).slice().reverse()){
   if(M.stale&&fx.latest&&s.seq<=fx.latest.seq)continue;
   fx.prev=fx.latest;fx.latest=s;
+  const lr=recv[recv.length-1]; // at very high send rates keep at most one update per 2 ms in the history
+  if(lr&&s.seq>lr.seq&&s.t-lr.t<2){s.wave=lr.wave;s.vm=lr.vm;s.k2=lr.k2;continue}
   if(!recv.some(x=>x.seq===s.seq)){
    let k=recv.length;while(k>0&&recv[k-1].seq>s.seq)k--;
    recv.splice(k,0,s);
@@ -445,7 +455,7 @@ function step(h){
  }
  while(t>=nextSend){hostSend(nextSend);nextSend+=1000/P.rate}
  while(t>=nextPing){ping();nextPing+=500}
- while(ev.length&&ev[0].when<=t)ev.shift().fn();
+ while(ev.length&&ev[0].when<=t)popEv().fn();
 }
 function fixedTarget(){
  const s=fx.latest;if(!s)return null;
