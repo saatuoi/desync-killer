@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.5.0.0")]
+[assembly: AssemblyVersion("2.6.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; }
@@ -811,7 +811,7 @@ class MainForm : Form
     static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
     static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
     static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
-    static readonly int[] SMax = { 1500, 500, 30, 1600, 2000, 50 };
+    static readonly int[] SMax = { 1500, 500, 30, 4000, 2000, 50 };
     static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
 
     static readonly string[] FKey = { "sync", "stale", "pred", "red", "smooth" };
@@ -859,7 +859,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.5";
+    const string AppVersion = "2.6";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -883,6 +883,7 @@ class MainForm : Form
     {
         using (Graphics g = CreateGraphics()) S = g.DpiX / 96f;
         mvs = new MvS(sim);
+        if (Program.CpuWarnTest >= 0) CpuWarnPct = Program.CpuWarnTest;
         Text = "Desync Killer";
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         BackColor = BG; ForeColor = Ink;
@@ -1119,6 +1120,8 @@ class MainForm : Form
             gNet.Controls.Add(row2);
             driftNow = Note("", W); driftNow.Margin = new Padding(0, 0, 0, Px(4));
             gNet.Controls.Add(driftNow);
+            cpuNow = Note("Simulation CPU: measuring...", W); cpuNow.Margin = new Padding(0, 0, 0, Px(4));
+            gNet.Controls.Add(cpuNow);
         }
         side.Controls.Add(gNet);
 
@@ -1456,6 +1459,45 @@ class MainForm : Form
     }
 
     // ---------- loop ----------
+    // ---------- CPU warning: how much of one core the simulation uses ----------
+    long simTicks; double cpuWinStart = -1, simLoad; int highCount; double dismissedRate = -1;
+    public static double CpuWarnPct = 40; // warn above this % of one CPU core
+    Panel cpuWarn; Label cpuWarnText, cpuNow;
+
+    void CheckCpu(double now)
+    {
+        if (cpuWinStart < 0) { cpuWinStart = now; simTicks = 0; return; }
+        if (now - cpuWinStart < 1000) return;
+        simLoad = 100.0 * simTicks / Stopwatch.Frequency * 1000 / (now - cpuWinStart);
+        cpuWinStart = now; simTicks = 0;
+        if (cpuNow != null) cpuNow.Text = "Simulation CPU: " + simLoad.ToString("0", CultureInfo.InvariantCulture) + "% of one core" + (simLoad > CpuWarnPct ? "  (high)" : "");
+        if ((mode == 0 || mode == 1) && !paused && simLoad > CpuWarnPct) highCount++; else highCount = 0;
+        if (highCount >= 2 && sim.Rate != dismissedRate && (cpuWarn == null || !cpuWarn.Visible)) ShowCpuWarning();
+    }
+
+    void ShowCpuWarning()
+    {
+        if (cpuWarn == null)
+        {
+            cpuWarn = new Panel { BackColor = Color.FromArgb(120, 0, 20), Size = new Size(Px(560), Px(230)), Anchor = AnchorStyles.None };
+            Label t = new Label { Text = "High CPU usage", ForeColor = Color.White, Font = new Font("Segoe UI", 18f, FontStyle.Bold), AutoSize = true, Location = new Point(Px(20), Px(16)) };
+            cpuWarnText = new Label { ForeColor = Color.White, Font = new Font("Segoe UI", 10f), AutoSize = false, Location = new Point(Px(20), Px(58)), Size = new Size(Px(520), Px(100)) };
+            Button lower = Btn("Lower to 1600 Hz"); lower.BackColor = Color.White; lower.ForeColor = Color.FromArgb(120, 0, 20); lower.FlatAppearance.BorderColor = Color.White;
+            lower.Location = new Point(Px(20), Px(170));
+            lower.Click += (s2, e2) => { sim.Rate = 1600; SyncUI(); SaveSettings(); cpuWarn.Visible = false; highCount = 0; };
+            Button keep = Btn("Keep going"); keep.BackColor = Color.FromArgb(120, 0, 20); keep.ForeColor = Color.White; keep.FlatAppearance.BorderColor = Color.White;
+            keep.Location = new Point(Px(200), Px(170));
+            keep.Click += (s2, e2) => { dismissedRate = sim.Rate; cpuWarn.Visible = false; highCount = 0; };
+            cpuWarn.Controls.Add(t); cpuWarn.Controls.Add(cpuWarnText); cpuWarn.Controls.Add(lower); cpuWarn.Controls.Add(keep);
+            Controls.Add(cpuWarn);
+        }
+        cpuWarnText.Text = "The simulation is using about " + simLoad.ToString("0", CultureInfo.InvariantCulture) + "% of one CPU core at " + Fmt(sim.Rate) + " Hz send rate. "
+            + "That can slow down your PC or a game running at the same time.\r\n\r\nReal games send 20 to 128 updates a second, and above a few hundred Hz the results barely change.";
+        cpuWarn.Location = new Point((ClientSize.Width - cpuWarn.Width) / 2, (ClientSize.Height - cpuWarn.Height) / 2);
+        cpuWarn.Visible = true;
+        cpuWarn.BringToFront();
+    }
+
     void Tick(object s, EventArgs e)
     {
         double now = sw.Elapsed.TotalMilliseconds;
@@ -1463,13 +1505,16 @@ class MainForm : Form
         lastMs = now;
         if (++trayTick % 60 == 0) UpdateTray();
         if (!Visible) return; // hidden in the tray: only the connection watcher runs
+        CheckCpu(now);
         if (mode == 0)
         {
             if (!paused)
             {
+                long t0 = sw.ElapsedTicks;
                 acc += dt;
                 while (acc >= 2) { sim.Step(2); acc -= 2; }
                 sim.Frame(dt);
+                simTicks += sw.ElapsedTicks - t0;
             }
             track.Invalidate(); chart.Invalidate();
             if (++statTick % 25 == 0) UpdateStats();
@@ -1479,9 +1524,11 @@ class MainForm : Form
             PollKeys();
             if (!paused)
             {
+                long t0 = sw.ElapsedTicks;
                 acc += dt;
                 while (acc >= 2) { mvs.Step(2); acc -= 2; }
                 mvs.Frame(dt);
+                simTicks += sw.ElapsedTicks - t0;
             }
             arena.Invalidate();
             if (++statTick % 25 == 0) UpdateMvsStats();
@@ -1917,6 +1964,12 @@ class MainForm : Form
         return o.ToArray();
     }
 
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (cpuWarn != null && cpuWarn.Visible) cpuWarn.Location = new Point((ClientSize.Width - cpuWarn.Width) / 2, (ClientSize.Height - cpuWarn.Height) / 2);
+    }
+
     protected override void SetVisibleCore(bool value)
     {
         if (!allowShow) { value = false; if (!IsHandleCreated) CreateHandle(); }
@@ -2045,6 +2098,7 @@ static class Program
 
     public static int StartMode;
     public static bool Background;
+    public static double CpuWarnTest = -1; // testing aid: --cpuwarn=N lowers the warning threshold
 
     [STAThread]
     static void Main(string[] args)
@@ -2053,6 +2107,7 @@ static class Program
         {
             if (a.StartsWith("--mode=")) int.TryParse(a.Substring(7), out StartMode);
             if (a == "--background") Background = true;
+            if (a.StartsWith("--cpuwarn=")) double.TryParse(a.Substring(10), NumberStyles.Float, CultureInfo.InvariantCulture, out CpuWarnTest);
         }
         try { if (Environment.OSVersion.Version.Major >= 6) SetProcessDPIAware(); } catch { }
         Application.EnableVisualStyles();

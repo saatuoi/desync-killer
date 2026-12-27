@@ -63,6 +63,7 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     <label class="sl"><span>Drift changes</span><select id="pdrift" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Never (use the slider)</option><option value="1">Every 100 ms</option><option value="2">Every 1 s</option><option value="3">Every 5 s</option></select></label>
     <label class="sl"><span>Direction</span><select id="pdriftdir" style="grid-column:span 2;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Both ways</option><option value="1">Ahead only (clock runs fast)</option><option value="2">Behind only (clock runs slow)</option></select></label>
     <p class="pinfo" id="driftnow"></p>
+    <p class="pinfo" id="cpunow">Simulation CPU: measuring...</p>
     <h2 style="margin-top:20px">Fixes on the fixed client</h2>
     <div class="fixes" id="fixes"></div>
     <style>
@@ -136,6 +137,13 @@ everyFrame(dt) {
   </div>
 </section>
 </main>
+<style>
+#cpuwarn{position:fixed;inset:0;display:none;place-items:center;background:rgba(0,0,0,.45);z-index:10;padding:16px}
+#cpuwarn>div{background:#78001a;color:#fff;max-width:560px;padding:20px 22px}
+#cpuwarn h2{font-size:26px;margin:0 0 8px}#cpuwarn p{margin:0 0 14px}
+#cpuwarn button{border-color:#fff;margin:0 8px 0 0}#cpuwarn .lo{background:#fff;color:#78001a}#cpuwarn .keep{background:#78001a;color:#fff}
+</style>
+<div id="cpuwarn" role="alertdialog" aria-labelledby="cwt"><div><h2 id="cwt">High CPU usage</h2><p id="cwtext"></p><button class="lo" id="cwlower">Lower to 1600 Hz</button><button class="keep" id="cwkeep">Keep going</button></div></div>
 
 <style>
 footer{border-top:4px solid var(--ink);padding:18px 0 28px;font-size:15px}
@@ -152,7 +160,7 @@ const SL=[
  {k:'lat',n:'Latency',u:'ms',min:0,max:1500,st:1},
  {k:'jit',n:'Jitter',u:'ms',min:0,max:500,st:1},
  {k:'loss',n:'Packet loss',u:'%',min:0,max:30,st:0.5},
- {k:'rate',n:'Send rate',u:'Hz',min:5,max:1600,st:1},
+ {k:'rate',n:'Send rate',u:'Hz',min:5,max:4000,st:1},
  {k:'off',n:'Clock offset',u:'ms',min:-2000,max:2000,st:5},
  {k:'drift',n:'Clock drift',u:'ms/s',min:0,max:50,st:0.5}];
 const FX=[
@@ -530,9 +538,26 @@ function stats(){
 }
 
 let last=performance.now(),acc=0;
+// CPU warning: how much of one core the simulation uses
+let simMs=0,cpuT0=-1,highN=0,dismissedRate=-1;
+const CPU_WARN=new URLSearchParams(location.search).has('cpuwarntest')?1:40; // warn above this % of one core
+function checkCpu(now){
+ if(cpuT0<0){cpuT0=now;simMs=0;return}
+ if(now-cpuT0<1000)return;
+ const load=100*simMs/(now-cpuT0);cpuT0=now;simMs=0;
+ $('cpunow').textContent='Simulation CPU: '+Math.round(load)+'% of one core'+(load>CPU_WARN?' (high)':'');
+ highN=!paused&&load>CPU_WARN?highN+1:0;
+ if(highN>=2&&P.rate!==dismissedRate&&$('cpuwarn').style.display!=='grid'){
+  $('cwtext').textContent='The simulation is using about '+Math.round(load)+'% of one CPU core at '+P.rate+' Hz send rate. That can slow down your device or a game running at the same time. Real games send 20 to 128 updates a second, and above a few hundred Hz the results barely change.';
+  $('cpuwarn').style.display='grid';$('cwlower').focus();
+ }
+}
+$('cwlower').addEventListener('click',()=>{P.rate=1600;syncUI();save();$('cpuwarn').style.display='none';highN=0});
+$('cwkeep').addEventListener('click',()=>{dismissedRate=P.rate;$('cpuwarn').style.display='none';highN=0});
 function loop(now){
  let dt=Math.min(now-last,50);last=now;
- if(!paused){acc+=dt;let h=2;while(acc>=h){step(h);acc-=h}frame(dt)}
+ if(!paused){const t0=performance.now();acc+=dt;let h=2;while(acc>=h){step(h);acc-=h}frame(dt);simMs+=performance.now()-t0}
+ checkCpu(now);
  const C=colors();drawTrack(C);drawChart(C);
  if(!paused&&(now|0)%4===0)stats();
  requestAnimationFrame(loop);
