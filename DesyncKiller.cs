@@ -17,11 +17,12 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Reflection;
+using System.Text;
 
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("2.9.0.0")]
+[assembly: AssemblyVersion("3.0.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -78,8 +79,9 @@ class Sim
 
     // movement: the player's speed follows one of these shapes
     public int Move;
+    public static volatile double[] MyTable; public static double MyFreq = 1; // the Wave creator's wave, one cycle, values -1..1
     public static readonly string[] MoveNames = { "Smooth (driving)", "Dodging (random chase)", "Sine wave", "Damped sine wave", "Triangle wave",
-        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave", "All waves mixed", "Complex 2", "Chainsaw" };
+        "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave", "All waves mixed", "Complex 2", "Chainsaw", "My wave (Wave creator)" };
 
     // what "Shape match" found in the latest movement
     public bool ShapeOK; public double ShapeP, ShapeCorr; public string ShapeName = "";
@@ -143,6 +145,14 @@ class Sim
             case 11: return W * (-0.6 + 0.6 * Math.Floor(((t / 1500) % 1) * 5)); // 5-step staircase every 1.5 s
             case 14: return W * (0.4 + 1.5 * (2 * SegShape(4, ph) - 1)); // Complex 2: your three sharp spikes, once per second
             case 15: return W * (0.4 + 1.5 * (2 * Math.Min(1, (SegShape(5, ph) - 0.075) / 0.585) - 1)); // Chainsaw: your jagged teeth on a hump, stretched to full height
+            case 16: // My wave: the wave made in the Wave creator tab
+            {
+                double[] tb = MyTable;
+                if (tb == null) return W * 0.4;
+                double x = ((t * MyFreq / 1000) % 1 + 1) % 1 * tb.Length;
+                int i0 = (int)x % tb.Length, i1 = (i0 + 1) % tb.Length;
+                return W * (0.4 + 1.5 * (tb[i0] + (tb[i1] - tb[i0]) * (x - Math.Floor(x))));
+            }
             default: return Omega(t);
         }
     }
@@ -547,7 +557,7 @@ class Sim
         else if (Move == CUSTOM || Move == MIX) StepCustom(h);
         else
         {
-            double target, tau = Move == 14 || Move == 15 ? 5 : 25; // speeds can't change instantly, so sharp corners get slightly rounded (less for your hand-drawn waves)
+            double target, tau = Move == 14 || Move == 15 || Move == 16 ? 5 : 25; // speeds can't change instantly, so sharp corners get slightly rounded (less for your hand-drawn waves)
             if (Move == 1)
             {
                 if (T >= dodgeUntil) // new move: sprint, slow down, or cut back the other way
@@ -885,7 +895,8 @@ class MainForm : Form
     int mode;
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
-    Control view0, view1, view2, view3, viewSet;
+    Control view0, view1, view2, view3, viewSet, viewWave;
+    ComboBox moveCombo; bool refreshingMoves; const string SavedPrefix = "Saved wave: ";
     Label predInfo, driftNow;
     bool overclock; // unlocks send rates above 8000 Hz, up to 32,000 Hz
     Control[] views;
@@ -898,7 +909,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "2.9";
+    const string AppVersion = "3.0";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -941,8 +952,8 @@ class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         Panel host = new Panel { Dock = DockStyle.Fill };
-        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3(); viewSet = BuildViewSettings();
-        views = new Control[] { view0, view1, view2, viewSet, view3 };
+        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3(); viewSet = BuildViewSettings(); viewWave = BuildViewWave();
+        views = new Control[] { view0, view1, view2, viewSet, view3, viewWave };
         foreach (Control c in views) host.Controls.Add(c);
         root.Controls.Add(host, 0, 0);
 
@@ -950,14 +961,16 @@ class MainForm : Form
         side.HandleCreated += (s, e) => { try { SetWindowTheme(side.Handle, "DarkMode_Explorer", null); } catch { } };
         root.Controls.Add(side, 1, 0);
         BuildSide(side);
+        RefreshWaveList(); // now that the Movement list exists, add the saved waves to it
 
         Panel header = new Panel { Dock = DockStyle.Top, Height = Px(92), Padding = new Padding(Px(16), Px(10), Px(16), 0) };
         header.Paint += (s, e) => { using (SolidBrush b = new SolidBrush(RedC)) e.Graphics.FillRectangle(b, 0, 0, header.Width, Px(4)); };
         Label title = new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true, Location = new Point(Px(14), Px(12)) };
         FlowLayoutPanel tabs = new FlowLayoutPanel { AutoSize = true, Location = new Point(Px(18), Px(56)), WrapContents = false };
-        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "Settings", "About" };
-        modeBtns = new Button[5];
-        for (int i = 0; i < 5; i++)
+        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "Settings", "About", "Wave creator" };
+        int[] order = { 0, 1, 2, 5, 3, 4 }; // tab order on screen
+        modeBtns = new Button[6];
+        foreach (int i in order)
         {
             int idx = i;
             Button b = Btn(tn[i]);
@@ -972,7 +985,7 @@ class MainForm : Form
         Controls.Add(header);
 
         SyncUI();
-        SetMode(Math.Max(0, Math.Min(4, Program.StartMode)));
+        SetMode(Math.Max(0, Math.Min(5, Program.StartMode)));
         timer.Interval = 15;
         timer.Tick += Tick;
         timer.Start();
@@ -1197,7 +1210,17 @@ class MainForm : Form
                     return c;
                 };
                 pick("Method", Sim.PredNames, sim.PredMode, v => { sim.PredMode = v; });
-                pick("Movement", Sim.MoveNames, sim.Move, v => { lock (simLock) { sim.Move = v; sim.Reset(); acc = 0; } });
+                moveCombo = pick("Movement", Sim.MoveNames, sim.Move, v =>
+                {
+                    if (refreshingMoves) return;
+                    if (v >= Sim.MoveNames.Length) // a saved wave: load it, then play it as "My wave"
+                    {
+                        string nm = (string)moveCombo.Items[v]; nm = nm.Substring(SavedPrefix.Length);
+                        try { WaveFromText(File.ReadAllText(Path.Combine(WavesDir, nm + ".wave"))); if (wName != null) wName.Text = nm; } catch { }
+                        v = 16;
+                    }
+                    lock (simLock) { sim.Move = v; sim.Reset(); acc = 0; }
+                });
                 pick("Saatuoi wave", Sim.SegSpeeds, sim.SegSpeed, v => { lock (simLock) { sim.SegSpeed = v; sim.Reset(); acc = 0; } });
                 pick("Flip", Sim.FlipNames, sim.Flip, v => { sim.Flip = v; });
                 pick("Distortion", Sim.DistNames, sim.Dist, v => { sim.Dist = v; });
@@ -1321,7 +1344,7 @@ class MainForm : Form
         gNet.Visible = m < 2; gActs.Visible = m < 2;
         gFix0.Visible = m == 0; gTest0.Visible = m == 0;
         gFix1.Visible = m == 1; gRB.Visible = m == 2;
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < modeBtns.Length; i++)
         {
             modeBtns[i].BackColor = i == m ? Ink : BG;
             modeBtns[i].ForeColor = i == m ? BG : Ink;
@@ -1406,6 +1429,7 @@ class MainForm : Form
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
                 if (k == "overclock") { overclock = on; continue; }
                 if (k == "multicore") { Sim.MultiCore = on; continue; }
+                if (k == "mywave") { WaveFromText(v.Replace("|", "\n")); continue; }
                 if (k == "driftdir" && int.TryParse(v, out iv)) { sim.DriftDir = Math.Max(0, Math.Min(2, iv)); continue; }
                 if (k == "driftmode" && int.TryParse(v, out iv)) { sim.DriftMode = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, iv)); continue; }
                 if (k == "dist" && int.TryParse(v, out iv)) { sim.Dist = Math.Max(0, Math.Min(Sim.DistNames.Length - 1, iv)); continue; }
@@ -1446,6 +1470,7 @@ class MainForm : Form
             lines.Add("driftdir=" + sim.DriftDir);
             lines.Add("overclock=" + (overclock ? "1" : "0"));
             lines.Add("multicore=" + (Sim.MultiCore ? "1" : "0"));
+            lines.Add("mywave=" + WaveToText("").Replace("\r\n", "|").Replace("\n", "|"));
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
         catch { }
@@ -2155,6 +2180,330 @@ class MainForm : Form
     }
 
     // ---------- settings tab ----------
+    // ---------- Wave creator ----------
+    readonly List<PointF> wpts = new List<PointF>(); // x 0..1 across one cycle, y -1..1
+    double wFreq = 1, wSmooth = 0.3;
+    const int MaxPoints = 50;
+    DBPanel wEdit, wPrev; TrackBar wFreqBar, wSmoothBar; Label wFreqVal, wSmoothVal, wCount, wStatus; TextBox wName; ListBox wList;
+    int wDrag = -1, wHover = -1;
+    static string WavesDir { get { return Path.Combine(DataDir, "Waves"); } }
+
+    // one cycle as 512 samples: straight lines between the points (wrapping around), then softened by the smoothness
+    static double[] BuildTable(List<PointF> pts, double smooth)
+    {
+        const int N = 512; double[] t = new double[N];
+        if (pts.Count == 0) return t;
+        List<PointF> p = new List<PointF>(pts); p.Sort((a, b) => a.X.CompareTo(b.X));
+        for (int i = 0; i < N; i++)
+        {
+            double x = (double)i / N;
+            if (p.Count == 1) { t[i] = p[0].Y; continue; }
+            int j = 0; while (j < p.Count && p[j].X <= x) j++;
+            PointF a = j == 0 ? new PointF(p[p.Count - 1].X - 1, p[p.Count - 1].Y) : p[j - 1];
+            PointF b = j == p.Count ? new PointF(p[0].X + 1, p[0].Y) : p[j];
+            double f = b.X - a.X > 1e-9 ? (x - a.X) / (b.X - a.X) : 0;
+            t[i] = a.Y + (b.Y - a.Y) * f;
+        }
+        int r = (int)Math.Round(smooth * 0.12 * N); // up to 12% of a cycle either side
+        for (int pass = 0; pass < 2 && r > 0; pass++)
+        {
+            double[] o = new double[N]; double sum = 0;
+            for (int k = -r; k <= r; k++) sum += t[((k % N) + N) % N];
+            for (int i = 0; i < N; i++)
+            {
+                o[i] = sum / (2 * r + 1);
+                sum += t[(i + r + 1) % N] - t[((i - r) % N + N) % N];
+            }
+            t = o;
+        }
+        return t;
+    }
+
+    void WaveChanged()
+    {
+        Sim.MyTable = BuildTable(wpts, wSmooth); Sim.MyFreq = wFreq;
+        if (wCount != null) wCount.Text = wpts.Count + " / " + MaxPoints + " points";
+        if (wEdit != null) { wEdit.Invalidate(); wPrev.Invalidate(); }
+    }
+
+    string WaveToText(string name)
+    {
+        List<string> L = new List<string>();
+        if (name.Length > 0) L.Add("name=" + name);
+        L.Add("freq=" + wFreq.ToString(CultureInfo.InvariantCulture));
+        L.Add("smooth=" + wSmooth.ToString(CultureInfo.InvariantCulture));
+        foreach (PointF q in wpts) L.Add("p=" + q.X.ToString("0.####", CultureInfo.InvariantCulture) + "," + q.Y.ToString("0.####", CultureInfo.InvariantCulture));
+        return string.Join("\r\n", L.ToArray());
+    }
+
+    void WaveFromText(string text)
+    {
+        wpts.Clear();
+        foreach (string raw in text.Split('\n'))
+        {
+            string line = raw.Trim(); int eq = line.IndexOf('='); if (eq < 0) continue;
+            string k = line.Substring(0, eq), v = line.Substring(eq + 1); double d;
+            if (k == "freq" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) wFreq = Math.Max(0.1, Math.Min(20, d));
+            else if (k == "smooth" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) wSmooth = Math.Max(0, Math.Min(1, d));
+            else if (k == "p" && wpts.Count < MaxPoints)
+            {
+                string[] xy = v.Split(','); double x, y;
+                if (xy.Length == 2 && double.TryParse(xy[0], NumberStyles.Float, CultureInfo.InvariantCulture, out x) && double.TryParse(xy[1], NumberStyles.Float, CultureInfo.InvariantCulture, out y))
+                    wpts.Add(new PointF((float)Math.Max(0, Math.Min(0.9999, x)), (float)Math.Max(-1, Math.Min(1, y))));
+            }
+        }
+        if (wFreqBar != null) { wFreqBar.Value = (int)Math.Round(wFreq * 10); wSmoothBar.Value = (int)Math.Round(wSmooth * 100); }
+        WaveChanged();
+    }
+
+    RectangleF EditArea() { float m = 40 * S; return new RectangleF(m, 16 * S, wEdit.ClientSize.Width - m - 16 * S, wEdit.ClientSize.Height - 40 * S); }
+    PointF ToScreen(PointF q, RectangleF a) { return new PointF(a.X + q.X * a.Width, a.Y + (1 - q.Y) / 2 * a.Height); }
+    int PointAt(Point m)
+    {
+        RectangleF a = EditArea(); int best = -1; double bd = 12 * S;
+        for (int i = 0; i < wpts.Count; i++) { PointF sp = ToScreen(wpts[i], a); double d = Math.Sqrt(Math.Pow(sp.X - m.X, 2) + Math.Pow(sp.Y - m.Y, 2)); if (d < bd) { bd = d; best = i; } }
+        return best;
+    }
+    PointF FromScreen(Point m)
+    {
+        RectangleF a = EditArea();
+        return new PointF((float)Math.Max(0, Math.Min(0.9999, (m.X - a.X) / a.Width)), (float)Math.Max(-1, Math.Min(1, 1 - 2 * (m.Y - a.Y) / a.Height)));
+    }
+
+    Control BuildViewWave()
+    {
+        TableLayoutPanel v = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3 };
+        v.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        v.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(330)));
+        v.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        v.RowStyles.Add(new RowStyle(SizeType.Percent, 65));
+        v.RowStyles.Add(new RowStyle(SizeType.Percent, 35));
+        v.Controls.Add(new Label { Text = "Click to add a point (up to 50).  Drag a point to move it.  Right-click a point to delete it.  The graph is one cycle of the wave.", ForeColor = Grey, AutoSize = true, Margin = new Padding(0, 0, 0, Px(6)) }, 0, 0);
+
+        wEdit = new DBPanel { Dock = DockStyle.Fill, BackColor = BG, Cursor = Cursors.Cross };
+        wEdit.Paint += PaintWaveEdit;
+        wEdit.MouseDown += (s, e) =>
+        {
+            int hit = PointAt(e.Location);
+            if (e.Button == MouseButtons.Right) { if (hit >= 0) { wpts.RemoveAt(hit); wHover = -1; WaveChanged(); SaveSettings(); } return; }
+            if (e.Button != MouseButtons.Left) return;
+            if (hit >= 0) { wDrag = hit; return; }
+            if (wpts.Count >= MaxPoints) { wStatus.Text = "That's the limit: 50 points. Right-click a point to delete it first."; return; }
+            wpts.Add(FromScreen(e.Location)); wDrag = wpts.Count - 1; WaveChanged();
+        };
+        wEdit.MouseMove += (s, e) =>
+        {
+            if (wDrag >= 0 && wDrag < wpts.Count) { wpts[wDrag] = FromScreen(e.Location); WaveChanged(); return; }
+            int h = PointAt(e.Location); if (h != wHover) { wHover = h; wEdit.Invalidate(); }
+        };
+        wEdit.MouseUp += (s, e) => { if (wDrag >= 0) { wDrag = -1; SaveSettings(); } };
+        v.Controls.Add(wEdit, 0, 1);
+
+        wPrev = new DBPanel { Dock = DockStyle.Fill, BackColor = BG };
+        wPrev.Paint += PaintWavePreview;
+        v.Controls.Add(wPrev, 0, 2);
+
+        FlowLayoutPanel side = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(14), 0, 0, 0) };
+        v.Controls.Add(side, 1, 0); v.SetRowSpan(side, 3);
+        int W = Px(300);
+        side.Controls.Add(Heading("Wave creator"));
+        wCount = new Label { AutoSize = true, ForeColor = Grey };
+        side.Controls.Add(wCount);
+
+        Func<string, int, int, int, TrackBar> slider = (label, min, max, val) =>
+        {
+            side.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(0, Px(12), 0, 0), Font = new Font("Segoe UI", 10f, FontStyle.Bold) });
+            TrackBar tb = new TrackBar { Minimum = min, Maximum = max, Value = Math.Max(min, Math.Min(max, val)), TickStyle = TickStyle.None, AutoSize = false, Width = W, Height = Px(32), BackColor = BG };
+            side.Controls.Add(tb);
+            return tb;
+        };
+        wFreqBar = slider("Frequency (how fast it repeats)", 1, 200, (int)Math.Round(wFreq * 10));
+        wFreqVal = new Label { AutoSize = true, ForeColor = Grey }; side.Controls.Add(wFreqVal);
+        wFreqBar.ValueChanged += (s, e) => { wFreq = wFreqBar.Value / 10.0; wFreqVal.Text = wFreq.ToString("0.0", CultureInfo.InvariantCulture) + " cycles per second"; WaveChanged(); SaveSettings(); };
+        wSmoothBar = slider("Smoothness", 0, 100, (int)Math.Round(wSmooth * 100));
+        wSmoothVal = new Label { AutoSize = true, ForeColor = Grey }; side.Controls.Add(wSmoothVal);
+        wSmoothBar.ValueChanged += (s, e) => { wSmooth = wSmoothBar.Value / 100.0; wSmoothVal.Text = wSmoothBar.Value + "% (0 = sharp corners, 100 = very smooth)"; WaveChanged(); SaveSettings(); };
+        wFreqVal.Text = wFreq.ToString("0.0", CultureInfo.InvariantCulture) + " cycles per second";
+        wSmoothVal.Text = wSmoothBar.Value + "% (0 = sharp corners, 100 = very smooth)";
+
+        FlowLayoutPanel r1 = new FlowLayoutPanel { AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(0, Px(12), 0, 0) };
+        Button use = Btn("Use in Desync sim");
+        use.Click += (s, e) =>
+        {
+            if (wpts.Count == 0) { wStatus.Text = "Add some points first."; return; }
+            lock (simLock) { sim.Move = 16; sim.Reset(); acc = 0; }
+            SaveSettings(); SetMode(0);
+            foreach (Control c in gFix0.Controls) foreach (Control cc in c.Controls) { ComboBox cb = cc as ComboBox; if (cb != null && cb.Items.Count == Sim.MoveNames.Length) cb.SelectedIndex = 16; }
+        };
+        Button clear = Btn("Clear"); clear.FlatAppearance.BorderSize = 1;
+        clear.Click += (s, e) => { wpts.Clear(); WaveChanged(); SaveSettings(); };
+        r1.Controls.Add(use); r1.Controls.Add(clear);
+        side.Controls.Add(r1);
+
+        side.Controls.Add(Heading("Save"));
+        side.Controls.Add(new Label { Text = "Name your wave (it shows up in Saved waves and in the Desync sim's Movement list)", AutoSize = true, MaximumSize = new Size(W, 0), ForeColor = Grey });
+        wName = new TextBox { Width = W, Font = new Font("Segoe UI", 11f), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle, Text = "" };
+        side.Controls.Add(wName);
+        Button save = Btn("Save wave"); save.Margin = new Padding(0, Px(6), 0, 0);
+        save.Click += (s, e) => SaveWave();
+        side.Controls.Add(save);
+        side.Controls.Add(new Label { Text = "Saved waves", AutoSize = true, ForeColor = Grey, Margin = new Padding(0, Px(12), 0, Px(2)) });
+        wList = new ListBox { Width = W, Height = Px(150), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Segoe UI", 10.5f) };
+        wList.DoubleClick += (s, e) => LoadWave();
+        side.Controls.Add(wList);
+        FlowLayoutPanel r2 = new FlowLayoutPanel { AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(0, Px(6), 0, 0) };
+        Button load = Btn("Load"); load.FlatAppearance.BorderSize = 1; load.Click += (s, e) => LoadWave();
+        Button del = Btn("Delete"); del.FlatAppearance.BorderSize = 1; del.Click += (s, e) => DeleteWave();
+        Button folder = Btn("Open folder"); folder.FlatAppearance.BorderSize = 1; folder.Click += (s, e) => { try { Directory.CreateDirectory(WavesDir); Process.Start("explorer.exe", "\"" + WavesDir + "\""); } catch { } };
+        r2.Controls.Add(load); r2.Controls.Add(del); r2.Controls.Add(folder);
+        side.Controls.Add(r2);
+        wStatus = new Label { AutoSize = true, MaximumSize = new Size(W, 0), ForeColor = Grey, Margin = new Padding(0, Px(8), 0, Px(20)) };
+        side.Controls.Add(wStatus);
+
+        RefreshWaveList();
+        WaveChanged();
+        return v;
+    }
+
+    static string SafeName(string n)
+    {
+        StringBuilder b = new StringBuilder();
+        foreach (char c in n.Trim()) if (char.IsLetterOrDigit(c) || c == ' ' || c == '-' || c == '_' || c == '.') b.Append(c);
+        string r = b.ToString().Trim().Trim('.');
+        return r.Length == 0 ? "My wave" : (r.Length > 60 ? r.Substring(0, 60) : r);
+    }
+
+    void RefreshWaveList()
+    {
+        if (wList == null) return;
+        wList.Items.Clear();
+        try
+        {
+            if (!Directory.Exists(WavesDir)) return;
+            string[] files = Directory.GetFiles(WavesDir, "*.wave"); Array.Sort(files);
+            foreach (string f in files) wList.Items.Add(Path.GetFileNameWithoutExtension(f));
+        }
+        catch { }
+        if (moveCombo != null) // keep the Desync sim's Movement list in step with the saved waves
+        {
+            refreshingMoves = true;
+            int sel = moveCombo.SelectedIndex;
+            while (moveCombo.Items.Count > Sim.MoveNames.Length) moveCombo.Items.RemoveAt(moveCombo.Items.Count - 1);
+            foreach (object o in wList.Items) moveCombo.Items.Add(SavedPrefix + o);
+            moveCombo.SelectedIndex = sel < moveCombo.Items.Count ? sel : 16;
+            refreshingMoves = false;
+        }
+    }
+
+    void SaveWave()
+    {
+        if (wpts.Count == 0) { wStatus.Text = "Add some points first."; return; }
+        if (wName.Text.Trim().Length == 0) { wStatus.Text = "Give your wave a name first, so it shows up in the lists."; wName.Focus(); return; }
+        string name = SafeName(wName.Text);
+        try
+        {
+            Directory.CreateDirectory(WavesDir);
+            string path = Path.Combine(WavesDir, name + ".wave");
+            bool existed = File.Exists(path);
+            File.WriteAllText(path, WaveToText(name));
+            RefreshWaveList();
+            wList.SelectedItem = name;
+            wStatus.Text = (existed ? "Updated \"" : "Saved \"") + name + "\" (" + wpts.Count + " points).";
+        }
+        catch (Exception ex) { wStatus.Text = "Couldn't save: " + ex.Message; }
+    }
+
+    void LoadWave()
+    {
+        if (wList.SelectedItem == null) { wStatus.Text = "Pick a saved wave in the list first."; return; }
+        string name = (string)wList.SelectedItem;
+        try { WaveFromText(File.ReadAllText(Path.Combine(WavesDir, name + ".wave"))); wName.Text = name; SaveSettings(); wStatus.Text = "Loaded \"" + name + "\"."; }
+        catch (Exception ex) { wStatus.Text = "Couldn't load: " + ex.Message; }
+    }
+
+    void DeleteWave()
+    {
+        if (wList.SelectedItem == null) { wStatus.Text = "Pick a saved wave in the list first."; return; }
+        string name = (string)wList.SelectedItem;
+        if (MessageBox.Show(this, "Delete the saved wave \"" + name + "\"? This can't be undone.", "Desync Killer", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        try { File.Delete(Path.Combine(WavesDir, name + ".wave")); RefreshWaveList(); wStatus.Text = "Deleted \"" + name + "\"."; }
+        catch (Exception ex) { wStatus.Text = "Couldn't delete: " + ex.Message; }
+    }
+
+    void PaintWaveEdit(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
+        RectangleF a = EditArea(); if (a.Width < 40 || a.Height < 40) return;
+        using (SolidBrush fl = new SolidBrush(Color.FromArgb(22, 22, 22))) g.FillRectangle(fl, a);
+        using (Pen grid = new Pen(Color.FromArgb(40, 40, 40)))
+        using (Font f = new Font("Segoe UI", 8.5f)) using (SolidBrush gb = new SolidBrush(Grey))
+        {
+            for (int i = 0; i <= 10; i++) { float x = a.X + a.Width * i / 10; g.DrawLine(grid, x, a.Y, x, a.Bottom); }
+            for (int i = 0; i <= 4; i++) { float y = a.Y + a.Height * i / 4; g.DrawLine(grid, a.X, y, a.Right, y); }
+            using (Pen zero = new Pen(Color.FromArgb(80, 80, 80))) g.DrawLine(zero, a.X, a.Y + a.Height / 2, a.Right, a.Y + a.Height / 2);
+            StringFormat rgt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+            g.DrawString("fast", f, gb, a.X - 4, a.Y + 6, rgt); g.DrawString("0", f, gb, a.X - 4, a.Y + a.Height / 2, rgt); g.DrawString("back", f, gb, a.X - 4, a.Bottom - 6, rgt);
+            StringFormat ctr = new StringFormat { Alignment = StringAlignment.Center };
+            g.DrawString("start of cycle", f, gb, a.X + 40 * S, a.Bottom + 4, ctr); g.DrawString("end of cycle", f, gb, a.Right - 40 * S, a.Bottom + 4, ctr);
+        }
+        double[] tb = Sim.MyTable;
+        if (wpts.Count >= 2)
+        {
+            List<PointF> p = new List<PointF>(wpts); p.Sort((q1, q2) => q1.X.CompareTo(q2.X));
+            using (Pen lin = new Pen(Color.FromArgb(90, 90, 90), 1) { DashStyle = DashStyle.Dash })
+            {
+                List<PointF> sp = new List<PointF>();
+                sp.Add(ToScreen(new PointF(0, (float)BuildTable(wpts, 0)[0]), a));
+                foreach (PointF q in p) sp.Add(ToScreen(q, a));
+                sp.Add(ToScreen(new PointF(1, (float)BuildTable(wpts, 0)[0]), a));
+                g.DrawLines(lin, sp.ToArray());
+            }
+        }
+        if (tb != null && wpts.Count > 0)
+        {
+            PointF[] cur = new PointF[tb.Length + 1];
+            for (int i = 0; i <= tb.Length; i++) cur[i] = ToScreen(new PointF((float)i / tb.Length, (float)tb[i % tb.Length]), a);
+            using (Pen wp = new Pen(RedC, 3 * S)) g.DrawLines(wp, cur);
+        }
+        using (SolidBrush pb = new SolidBrush(Ink)) using (Pen ring = new Pen(RedC, 2 * S))
+            for (int i = 0; i < wpts.Count; i++)
+            {
+                PointF sp = ToScreen(wpts[i], a); float r = (i == wHover || i == wDrag ? 8 : 6) * S;
+                g.FillEllipse(pb, sp.X - r, sp.Y - r, 2 * r, 2 * r);
+                if (i == wHover || i == wDrag) g.DrawEllipse(ring, sp.X - r - 2, sp.Y - r - 2, 2 * r + 4, 2 * r + 4);
+            }
+        if (wpts.Count == 0)
+            using (Font f = new Font("Segoe UI", 14f)) using (SolidBrush b = new SolidBrush(Grey))
+                g.DrawString("Click anywhere here to start drawing your wave", f, b, new RectangleF(a.X, a.Y, a.Width, a.Height), new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
+    }
+
+    void PaintWavePreview(object sender, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
+        float L = 40 * S, T = 26 * S, w = wPrev.ClientSize.Width - L - 16 * S, h = wPrev.ClientSize.Height - T - 26 * S;
+        if (w < 40 || h < 20) return;
+        using (Font f = new Font("Segoe UI", 9f, FontStyle.Bold)) using (SolidBrush b = new SolidBrush(Ink))
+            g.DrawString("Preview: 3 seconds at " + wFreq.ToString("0.0", CultureInfo.InvariantCulture) + " cycles per second", f, b, L, 4 * S);
+        using (Pen grid = new Pen(LineC)) using (Font f = new Font("Segoe UI", 8.5f)) using (SolidBrush gb = new SolidBrush(Grey))
+        {
+            g.DrawLine(grid, L, T + h / 2, L + w, T + h / 2);
+            StringFormat c = new StringFormat { Alignment = StringAlignment.Center };
+            for (int sx = 0; sx <= 3; sx++) { float x = L + w * sx / 3; g.DrawLine(grid, x, T, x, T + h); g.DrawString(sx + " s", f, gb, x, T + h + 4, c); }
+        }
+        double[] tb = Sim.MyTable;
+        if (tb == null || wpts.Count == 0) return;
+        int n = (int)Math.Max(200, w);
+        PointF[] pts = new PointF[n + 1];
+        for (int i = 0; i <= n; i++)
+        {
+            double t = 3000.0 * i / n, x = ((t * wFreq / 1000) % 1) * tb.Length;
+            int i0 = (int)x % tb.Length, i1 = (i0 + 1) % tb.Length;
+            double v = tb[i0] + (tb[i1] - tb[i0]) * (x - Math.Floor(x));
+            pts[i] = new PointF(L + w * i / n, (float)(T + (1 - v) / 2 * h));
+        }
+        using (Pen wp = new Pen(RedC, 2 * S)) g.DrawLines(wp, pts);
+    }
+
     Control BuildViewSettings()
     {
         FlowLayoutPanel v = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(4), Px(16), 0, Px(16)) };
