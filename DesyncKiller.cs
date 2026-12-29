@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("3.6.0.0")]
+[assembly: AssemblyVersion("3.7.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD; public bool Wave, Dec; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -119,7 +119,7 @@ class Sim
         {
             Lat = Lat, Jit = Jit, Loss = Loss, Rate = Rate, Off = Off, Drift = Drift, Sync = Sync, Stale = Stale, Pred = Pred, Red = Red, Smooth = Smooth,
             PredMode = PredMode, Move = Move, SegSpeed = SegSpeed, Flip = Flip, Dist = Dist, DriftMode = DriftMode, DriftDir = DriftDir,
-            Momentum = Momentum, Bounce = Bounce, Dual = Dual, JumboRate = JumboRate, JumboN = JumboN
+            Momentum = Momentum, Bounce = Bounce, Dual = Dual, JumboRate = JumboRate, JumboN = JumboN, MinDelay = MinDelay
         };
         c.Reset();
         return c;
@@ -290,8 +290,12 @@ class Sim
     {
         double g = rng.NextDouble() + rng.NextDouble() + rng.NextDouble();
         g = (g - 1.5) / 0.5;
-        return Math.Max(0.5, Lat + Math.Abs(g) * Jit);
+        return Math.Max(MinDelay, Lat + Math.Abs(g) * Jit);
     }
+    // the fastest a packet can arrive; 0.5 ms is about as low as a real network goes, smaller values are test-only
+    public static readonly double[] MinDelays = { 0.5, 0.1, 0.05, 0.01, 0 };
+    public static readonly string[] MinDelayNames = { "0.5 ms (real-world)", "0.1 ms (test only)", "0.05 ms (test only)", "0.01 ms (test only)", "Instant (impossible)" };
+    public double MinDelay = 0.5;
     public bool Lost() { return rng.NextDouble() * 100 < Loss; }
     void At(double when, Action fn) { ev.Add(when, fn); }
 
@@ -981,7 +985,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "3.6";
+    const string AppVersion = "3.7";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1256,6 +1260,15 @@ class MainForm : Form
             dd.SelectedIndexChanged += (s2, e2) => { sim.DriftDir = dd.SelectedIndex; SaveSettings(); };
             row2.Controls.Add(dd);
             gNet.Controls.Add(row2);
+            Panel row3 = new Panel { Width = W, Height = Px(36), Margin = new Padding(0, 0, 0, Px(4)) };
+            row3.Controls.Add(new Label { Text = "Min. delay", AutoSize = false, Width = Px(105), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
+            ComboBox md = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(215), Location = new Point(Px(105), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
+            md.Items.AddRange(Sim.MinDelayNames);
+            md.SelectedIndex = Math.Max(0, Array.IndexOf(Sim.MinDelays, sim.MinDelay));
+            md.SelectedIndexChanged += (s2, e2) => { lock (simLock) sim.MinDelay = Sim.MinDelays[md.SelectedIndex]; SaveSettings(); };
+            row3.Controls.Add(md);
+            gNet.Controls.Add(row3);
+            gNet.Controls.Add(Note("The fastest any packet can arrive. Below 0.5 ms is test-only: real networks can't get there.", W));
             driftNow = Note("", W); driftNow.Margin = new Padding(0, 0, 0, Px(4));
             gNet.Controls.Add(driftNow);
             cpuNow = Note("Simulation CPU: measuring...", W); cpuNow.Margin = new Padding(0, 0, 0, Px(4));
@@ -1578,6 +1591,7 @@ class MainForm : Form
                 if (k == "momentum" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Momentum = Math.Max(0, Math.Min(1, dv)); continue; }
                 if (k == "bounce" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Bounce = Math.Max(0, Math.Min(1, dv)); continue; }
                 if (k == "mywave") { WaveFromText(v.Replace("|", "\n")); continue; }
+                if (k == "mindelay") { double dd; if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dd) && Array.IndexOf(Sim.MinDelays, dd) >= 0) sim.MinDelay = dd; continue; }
                 if (k == "driftdir" && int.TryParse(v, out iv)) { sim.DriftDir = Math.Max(0, Math.Min(2, iv)); continue; }
                 if (k == "driftmode" && int.TryParse(v, out iv)) { sim.DriftMode = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, iv)); continue; }
                 if (k == "dist" && int.TryParse(v, out iv)) { sim.Dist = Math.Max(0, Math.Min(Sim.DistNames.Length - 1, iv)); continue; }
@@ -1616,6 +1630,7 @@ class MainForm : Form
             lines.Add("dist=" + sim.Dist);
             lines.Add("driftmode=" + sim.DriftMode);
             lines.Add("driftdir=" + sim.DriftDir);
+            lines.Add("mindelay=" + sim.MinDelay.ToString(CultureInfo.InvariantCulture));
             lines.Add("overclock=" + (overclock ? "1" : "0"));
             lines.Add("multicore=" + (Sim.MultiCore ? "1" : "0"));
             lines.Add("dual=" + (sim.Dual ? "1" : "0"));
@@ -2247,7 +2262,7 @@ class MainForm : Form
         rows.Add(new[] { "Desync removed", liveOk ? (liveGain * 100).ToString("0", ic) + "%" : "-", "" });
         rows.Add(new[] { "At 0 ms", liveOk ? liveZero.ToString("0", ic) + "% of time" : "-", "" });
         rows.Add(null);
-        rows.Add(new[] { "Latency", Fmt(sim.Lat) + " ms", "g" });
+        rows.Add(new[] { "Latency", Fmt(sim.Lat) + " ms" + (sim.MinDelay < 0.5 ? " (min " + sim.MinDelay.ToString(ic) + ")" : ""), sim.MinDelay < 0.5 ? "r" : "g" });
         rows.Add(new[] { "Jitter", Fmt(sim.Jit) + " ms", "g" });
         rows.Add(new[] { "Packet loss", Fmt(sim.Loss) + "%", "g" });
         rows.Add(new[] { "Clock offset", Fmt(sim.Off) + " ms", "g" });
