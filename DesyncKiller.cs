@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("3.5.0.0")]
+[assembly: AssemblyVersion("3.6.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD; public bool Wave, Dec; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -949,7 +949,7 @@ class MainForm : Form
     DBPanel track, chart;
     Label nAvg, nP95, fAvg, fP95, gain, jumps, headline, status;
     readonly Dictionary<string, TrackBar> bars = new Dictionary<string, TrackBar>();
-    readonly Dictionary<string, Label> vals = new Dictionary<string, Label>();
+    readonly Dictionary<string, TextBox> vals = new Dictionary<string, TextBox>(); // typeable value boxes next to the sliders
     readonly Dictionary<string, CheckBox> checks = new Dictionary<string, CheckBox>();
     Button pauseBtn, pingBtn; TextBox hostBox;
     bool paused, loading;
@@ -981,7 +981,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "3.5";
+    const string AppVersion = "3.6";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1214,17 +1214,25 @@ class MainForm : Form
             int idx = i;
             Panel row = new Panel { Width = W, Height = Px(38), Margin = new Padding(0) };
             Label name = new Label { Text = SName[i], AutoSize = false, Width = Px(105), Height = Px(30), Location = new Point(0, Px(4)), TextAlign = ContentAlignment.MiddleLeft };
-            TrackBar tb = new TrackBar { Minimum = SMin[i] * SScale[i], Maximum = SMax[i] * SScale[i], TickStyle = TickStyle.None, AutoSize = false, Width = Px(215), Height = Px(32), Location = new Point(Px(105), Px(4)), BackColor = BG };
-            Label v = new Label { AutoSize = false, Width = Px(80), Height = Px(30), Location = new Point(Px(320), Px(4)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+            TrackBar tb = new TrackBar { Minimum = SMin[i] * SScale[i], Maximum = SMax[i] * SScale[i], TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(32), Location = new Point(Px(105), Px(4)), BackColor = BG };
+            TextBox v = new TextBox { Width = Px(66), Location = new Point(Px(298), Px(7)), TextAlign = HorizontalAlignment.Right, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
+            Label unit = new Label { Text = SUnit[i], AutoSize = false, Width = Px(36), Height = Px(30), Location = new Point(Px(366), Px(4)), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Grey };
+            // typing a value: Enter or leaving the box applies it (clamped to the slider's range), Esc puts the old value back
+            v.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { CommitBox(idx); e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Escape) { SyncUI(); e.SuppressKeyPress = true; }
+            };
+            v.Leave += (s, e) => CommitBox(idx);
             tb.ValueChanged += (s, e) =>
             {
                 if (loading) return;
                 SetVal(SKey[idx], (double)tb.Value / SScale[idx]);
-                vals[SKey[idx]].Text = Fmt(GetVal(SKey[idx])) + " " + SUnit[idx];
+                vals[SKey[idx]].Text = Fmt(GetVal(SKey[idx]));
                 if (SKey[idx] == "rate") vals["rate"].ForeColor = GetVal("rate") > 8000 ? RedC : Ink; // red = overclocked
                 SaveSettings();
             };
-            row.Controls.Add(name); row.Controls.Add(tb); row.Controls.Add(v);
+            row.Controls.Add(name); row.Controls.Add(tb); row.Controls.Add(v); row.Controls.Add(unit);
             bars[SKey[i]] = tb; vals[SKey[i]] = v;
             gNet.Controls.Add(row);
         }
@@ -1493,6 +1501,26 @@ class MainForm : Form
         switch (k) { case "sync": sim.Sync = v; break; case "stale": sim.Stale = v; break; case "pred": sim.Pred = v; break; case "red": sim.Red = v; break; default: sim.Smooth = v; break; }
     }
 
+    // apply a typed value from a slider's value box
+    void CommitBox(int i)
+    {
+        if (loading) return;
+        string k = SKey[i];
+        string t = vals[k].Text.Trim().Replace(",", "").Replace(" ", "");
+        foreach (string u in new[] { "ms/s", "ms", "%", "hz", "Hz", "HZ", "k" }) if (u != "k" && t.EndsWith(u)) { t = t.Substring(0, t.Length - u.Length); break; }
+        double mul = 1;
+        if (t.EndsWith("k") || t.EndsWith("K")) { mul = 1000; t = t.Substring(0, t.Length - 1); } // "120k" = 120000
+        double d;
+        if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && !double.IsNaN(d) && !double.IsInfinity(d))
+        {
+            d *= mul;
+            int mx = k == "rate" ? (overclock ? 120000 : 8000) : SMax[i];
+            d = Math.Max(SMin[i], Math.Min(mx, d));
+            if (Math.Abs(d - GetVal(k)) > 1e-9) { lock (simLock) SetVal(k, d); SaveSettings(); }
+        }
+        SyncUI(); // shows the value actually used (or the old one if the text wasn't a number)
+    }
+
     void SyncUI()
     {
         loading = true;
@@ -1503,7 +1531,7 @@ class MainForm : Form
             double v = Math.Max(SMin[i], Math.Min(mx, GetVal(SKey[i])));
             SetVal(SKey[i], v);
             bars[SKey[i]].Value = (int)Math.Round(v * SScale[i]);
-            vals[SKey[i]].Text = Fmt(v) + " " + SUnit[i];
+            vals[SKey[i]].Text = Fmt(v);
             if (SKey[i] == "rate") vals["rate"].ForeColor = v > 8000 ? RedC : Ink; // red = overclocked
         }
         foreach (string k in FKey) checks[k].Checked = GetFix(k);
@@ -2109,6 +2137,7 @@ class MainForm : Form
         }
     }
 
+    double liveNA, liveFA, liveGain, liveN95, liveF95, liveZero; bool liveOk; // last 10 s, for the live data panel
     void UpdateStats() { lock (simLock) UpdateStatsNow(); }
     void UpdateStatsNow()
     {
@@ -2117,6 +2146,8 @@ class MainForm : Form
         if (n.Count < 10) return;
         n.Sort(); f.Sort();
         double na = Avg(n), fa = Avg(f), g = Math.Max(0, 1 - fa / na);
+        int z = 0; foreach (double x in f) if (Math.Round(x) == 0) z++;
+        liveNA = na; liveFA = fa; liveGain = g; liveN95 = n[(int)(n.Count * 0.95)]; liveF95 = f[(int)(f.Count * 0.95)]; liveZero = 100.0 * z / f.Count; liveOk = true;
         nAvg.Text = Math.Round(na) + " ms"; nP95.Text = "worst 5%: " + Math.Round(n[(int)(n.Count * 0.95)]) + " ms";
         fAvg.Text = Math.Round(fa) + " ms"; fP95.Text = "worst 5%: " + Math.Round(f[(int)(f.Count * 0.95)]) + " ms";
         gain.Text = Math.Round(g * 100) + "%";
@@ -2152,7 +2183,10 @@ class MainForm : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
         float w = track.ClientSize.Width, h = track.ClientSize.Height;
-        float cx = w / 2, cy = h / 2, R = Math.Min(w, h) / 2 - 30 * S;
+        Sample last = sim.Samples.Count > 0 ? sim.Samples[sim.Samples.Count - 1] : null;
+        // live data panel on the left; the ring is centred in the space that's left
+        float left = w >= 560 * S ? DrawLivePanel(g, last) + 16 * S : 0;
+        float cx = left + (w - left) / 2, cy = h / 2, R = Math.Min(w - left, h) / 2 - 30 * S;
         if (R < 30) return;
 
         using (Pen p = new Pen(LineC, 22 * S)) g.DrawEllipse(p, cx - R, cy - R, 2 * R, 2 * R);
@@ -2181,7 +2215,6 @@ class MainForm : Form
             using (SolidBrush b = new SolidBrush(Ink)) g.FillEllipse(b, q.X - r, q.Y - r, 2 * r, 2 * r);
         }
 
-        Sample last = sim.Samples.Count > 0 ? sim.Samples[sim.Samples.Count - 1] : null;
         StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
         using (Font big = new Font("Segoe UI", Math.Max(22f, R * 0.24f), FontStyle.Bold, GraphicsUnit.Pixel))
         using (Font sm = new Font("Segoe UI", Math.Max(12f, R * 0.065f), FontStyle.Regular, GraphicsUnit.Pixel))
@@ -2192,6 +2225,63 @@ class MainForm : Form
             g.DrawString(last != null ? Math.Round(last.F) + " ms" : "-", big, ink, cx, cy - R * 0.08f, sf);
             g.DrawString("fixed client desync now", sm, grey, cx, cy + R * 0.13f, sf);
             if (last != null) g.DrawString("naive: " + Math.Round(last.N) + " ms", sm, red, cx, cy + R * 0.26f, sf);
+        }
+    }
+
+    // the live data panel in the top-left corner of the Desync sim
+    // returns the right edge of the panel
+    float DrawLivePanel(Graphics g, Sample last)
+    {
+        CultureInfo ic = CultureInfo.InvariantCulture;
+        Func<double, string> ms = x => (x < 10 ? x.ToString("0.00", ic) : x.ToString("0", ic)) + " ms";
+        var rows = new List<string[]>(); // label, value, colour (r = red, g = grey, else white)
+        rows.Add(new[] { "Send rate", Fmt(sim.Rate) + " Hz", sim.Rate > 8000 ? "r" : "" });
+        rows.Add(new[] { "CPU (1 core)", simLoad.ToString("0", ic) + "%", simLoad > CpuWarnPct ? "r" : "" });
+        rows.Add(null);
+        rows.Add(new[] { "Fixed now", last != null ? ms(last.F) : "-", "" });
+        rows.Add(new[] { "Fixed avg", liveOk ? ms(liveFA) : "-", "" });
+        rows.Add(new[] { "Fixed worst", liveOk ? ms(liveF95) : "-", "g" });
+        rows.Add(new[] { "Naive now", last != null && sim.NvOk ? ms(last.N) : "-", "r" });
+        rows.Add(new[] { "Naive avg", liveOk ? ms(liveNA) : "-", "r" });
+        rows.Add(new[] { "Naive worst", liveOk ? ms(liveN95) : "-", "g" });
+        rows.Add(new[] { "Desync removed", liveOk ? (liveGain * 100).ToString("0", ic) + "%" : "-", "" });
+        rows.Add(new[] { "At 0 ms", liveOk ? liveZero.ToString("0", ic) + "% of time" : "-", "" });
+        rows.Add(null);
+        rows.Add(new[] { "Latency", Fmt(sim.Lat) + " ms", "g" });
+        rows.Add(new[] { "Jitter", Fmt(sim.Jit) + " ms", "g" });
+        rows.Add(new[] { "Packet loss", Fmt(sim.Loss) + "%", "g" });
+        rows.Add(new[] { "Clock offset", Fmt(sim.Off) + " ms", "g" });
+        rows.Add(new[] { "Clock drift", sim.CurDrift.ToString("0.0", ic) + " ms/s", "g" });
+        rows.Add(new[] { "Prediction", !sim.Pred ? "off" : sim.PredMode == Sim.ADAPTIVE ? "Adaptive: " + Sim.ShortNames[Math.Max(0, Math.Min(Sim.NM - 1, sim.Chosen))] : Sim.ShortNames[Math.Max(0, Math.Min(Sim.NM - 1, sim.PredMode))], "g" });
+        if (sim.Dual) rows.Add(new[] { "Jumbo lost", sim.JumboSent > 0 ? (100.0 * sim.JumboLost / sim.JumboSent).ToString("0", ic) + "%" : "-", "g" });
+
+        using (Font hf = new Font("Segoe UI", 10f, FontStyle.Bold))
+        using (Font f = new Font("Segoe UI", 9f))
+        using (Font fb = new Font("Segoe UI", 9f, FontStyle.Bold))
+        using (SolidBrush ink = new SolidBrush(Ink)) using (SolidBrush grey = new SolidBrush(Grey)) using (SolidBrush red = new SolidBrush(RedC))
+        using (SolidBrush bg = new SolidBrush(Color.FromArgb(230, 20, 20, 20))) using (Pen border = new Pen(LineC, 1))
+        {
+            float lh = f.GetHeight(g) + 3 * S, pad = 10 * S;
+            float colW = 0, valW = 0;
+            foreach (var r in rows) if (r != null) { colW = Math.Max(colW, g.MeasureString(r[0], f).Width); valW = Math.Max(valW, g.MeasureString(r[1], fb).Width); }
+            float boxW = (float)Math.Ceiling(pad * 2 + colW + 14 * S + valW);
+            float boxH = pad * 2 + hf.GetHeight(g) + 6 * S;
+            foreach (var r in rows) boxH += r == null ? 6 * S : lh;
+            float x0 = 10 * S, y0 = 10 * S;
+            g.FillRectangle(bg, x0, y0, boxW, boxH);
+            g.DrawRectangle(border, x0, y0, boxW, boxH);
+            float y = y0 + pad;
+            g.DrawString("LIVE DATA", hf, ink, x0 + pad, y);
+            y += hf.GetHeight(g) + 6 * S;
+            StringFormat right = new StringFormat { Alignment = StringAlignment.Far, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+            foreach (var r in rows)
+            {
+                if (r == null) { using (Pen p = new Pen(LineC)) g.DrawLine(p, x0 + pad, y + 3 * S, x0 + boxW - pad, y + 3 * S); y += 6 * S; continue; }
+                g.DrawString(r[0], f, grey, x0 + pad, y);
+                g.DrawString(r[1], fb, r[2] == "r" ? red : r[2] == "g" ? grey : ink, new RectangleF(x0 + pad + colW, y, boxW - 2 * pad - colW, lh), right);
+                y += lh;
+            }
+            return x0 + boxW;
         }
     }
 
