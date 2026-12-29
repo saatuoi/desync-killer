@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("3.3.0.0")]
+[assembly: AssemblyVersion("3.4.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD; public bool Wave, Dec; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -89,7 +89,7 @@ class Sim
     public bool ShapeOK; public double ShapeP, ShapeCorr; public string ShapeName = "";
     double[] grid; double gridT0, lastFit; const double GD = 10; // speed history, one value per 10 ms
 
-    readonly Random rng = new Random();
+    readonly Random rng;
     public double T, Th;
     EvQueue ev; int seq; List<Snap> hist; double nextSend, nextPing;
     public double NvTh; public bool NvOk;
@@ -111,13 +111,47 @@ class Sim
     public bool Flipped(double t) { return Flip == 1 || (Flip >= 2 && ((long)Math.Floor(t / FlipEvery[Flip])) % 2 == 1); }
     public int SegIdx; double segStart, segLen;
 
-    public Sim() { Reset(); }
+    public Sim() : this(Environment.TickCount) { }
+    public Sim(int seed) { rng = new Random(seed); Reset(); }
+    public Sim CopySettings(int seed)
+    {
+        Sim c = new Sim(seed)
+        {
+            Lat = Lat, Jit = Jit, Loss = Loss, Rate = Rate, Off = Off, Drift = Drift, Sync = Sync, Stale = Stale, Pred = Pred, Red = Red, Smooth = Smooth,
+            PredMode = PredMode, Move = Move, SegSpeed = SegSpeed, Flip = Flip, Dist = Dist, DriftMode = DriftMode, DriftDir = DriftDir,
+            Momentum = Momentum, Bounce = Bounce, Dual = Dual, JumboRate = JumboRate, JumboN = JumboN
+        };
+        c.Reset();
+        return c;
+    }
+
+    // dual sender: alongside the normal small packets, a second stream of jumbo packets, each carrying the last JumboN updates
+    public bool Dual;
+    public double JumboRate = 20;      // jumbo packets per second
+    public int JumboN = 50;            // updates per jumbo packet
+    public int JumboSent, JumboLost, JumboFirst; // sent, lost, updates that arrived first in a jumbo packet
+    List<Snap> hostHist; double nextJumbo;
+    public static int JumboBytes(int n) { return 40 + 24 * n; } // header + 24 bytes per update
+    public static int Pieces(int bytes) { return (bytes + 1471) / 1472; } // the internet carries about 1500 bytes per packet
+
+    void JumboSend(double at)
+    {
+        int n = Math.Min(JumboN, hostHist.Count);
+        if (n == 0) return;
+        List<Snap> snaps = hostHist.GetRange(0, n);
+        int bytes = JumboBytes(n), pieces = Pieces(bytes);
+        JumboSent++;
+        for (int i = 0; i < pieces; i++) if (Lost()) { JumboLost++; return; } // lose one piece, lose the whole packet
+        double sendTime = bytes * 8 / 10000.0; // bigger packets take longer to send (10 Mbit/s upload)
+        At(at + sendTime + Delay(), () => OnFixed(snaps, true));
+    }
 
     public void Reset()
     {
         T = 0; Th = 0; ev = new EvQueue(); seq = 0; hist = new List<Snap>(); nextSend = 0; nextPing = 0;
         NvTh = 0; NvOk = false; Latest = null; fxOff = 0; pings = new List<PingS>(); corr = 0; lastTarget = null;
         Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
+        hostHist = new List<Snap>(); nextJumbo = 0; JumboSent = JumboLost = JumboFirst = 0;
         recv = new List<Snap>(); ageEst = 100; for (int i = 0; i < NM; i++) Err[i] = 0;
         curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0; stepLevel = W; stepUntil = 0; momW = W; momA = 0;
         SegIdx = 0; segStart = 0; segLen = 0;
@@ -474,9 +508,10 @@ class Sim
         }
     }
 
-    void OnFixed(List<Snap> snaps)
+    void OnFixed(List<Snap> snaps) { OnFixed(snaps, false); }
+    void OnFixed(List<Snap> snaps, bool jumbo)
     {
-        int n = Red ? snaps.Count : 1;
+        int n = Red || jumbo ? snaps.Count : 1;
         for (int i = n - 1; i >= 0; i--) // oldest first, newest last
         {
             Snap s = snaps[i];
@@ -489,6 +524,7 @@ class Sim
                 s.Wave = lr.Wave; s.Vm = lr.Vm; s.K2 = lr.K2; s.Dec = lr.Dec; s.Vbar = lr.Vbar; s.TauD = lr.TauD; // reuse the latest fits
                 continue;
             }
+            if (jumbo && (Latest == null || s.Seq >= Latest.Seq) && !recv.Exists(x => x.Seq == s.Seq)) JumboFirst++;
             if (!recv.Exists(x => x.Seq == s.Seq))
             {
                 int k = recv.Count;
@@ -510,6 +546,7 @@ class Sim
     {
         Snap s = new Snap { Seq = ++seq, T = at, Th = Th - HostW() * (T - at), W = HostW(), A = HostA() };
         hist.Insert(0, s);
+        hostHist.Insert(0, s); if (hostHist.Count > 256) hostHist.RemoveAt(256);
         if (hist.Count > 3) hist.RemoveAt(3);
         List<Snap> snaps = new List<Snap>(hist);
         if (Lost()) return;
@@ -614,6 +651,8 @@ class Sim
         }
         else { momW = HostW(); momA = 0; }
         while (T >= nextSend) { HostSend(nextSend); nextSend += 1000 / Rate; }
+        while (Dual && T >= nextJumbo) { JumboSend(nextJumbo); nextJumbo += 1000 / JumboRate; }
+        if (!Dual) nextJumbo = T;
         while (T >= nextPing) { DoPing(); nextPing += 500; }
         while (ev.Count > 0 && ev.NextWhen <= T) ev.Pop().Fn();
     }
@@ -928,6 +967,7 @@ class MainForm : Form
     readonly RBCheck rb = new RBCheck();
     Control view0, view1, view2, view3, viewSet, viewWave, viewDns;
     TrackBar momBar, bounceBar;
+    Label jumboInfo, compareInfo; Button compareBtn;
     ComboBox moveCombo; bool refreshingMoves; const string SavedPrefix = "Saved wave: ";
     Label predInfo, driftNow;
     bool overclock; // unlocks send rates above 8000 Hz, up to 32,000 Hz
@@ -941,7 +981,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "3.3";
+    const string AppVersion = "3.4";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1274,6 +1314,33 @@ class MainForm : Form
                 gFix0.Controls.Add(predInfo);
             }
         }
+        {
+            gFix0.Controls.Add(Heading("Dual sender"));
+            CheckBox dual = new CheckBox { Text = "Send small + jumbo packets at the same time", Checked = sim.Dual, AutoSize = true, Font = new Font("Segoe UI", 10f, FontStyle.Bold), Cursor = Cursors.Hand };
+            dual.CheckedChanged += (s2, e2) => { lock (simLock) { sim.Dual = dual.Checked; } if (!loading) SaveSettings(); };
+            gFix0.Controls.Add(dual);
+            gFix0.Controls.Add(new Label { Text = "Small packets carry the latest update. Jumbo packets come less often but carry many recent updates, so one arriving can fill gaps left by lost small packets. Over ~1500 bytes they get split, and losing any piece loses the whole packet.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), 0, 0, Px(4)), Font = new Font("Segoe UI", 8.5f) });
+            Func<string, int, int, int, Func<int, string>, Action<int>, TrackBar> srow = (label, min, max, val, fmt, set) =>
+            {
+                Panel row = new Panel { Width = W - Px(20), Height = Px(34), Margin = new Padding(Px(18), 0, 0, Px(2)) };
+                row.Controls.Add(new Label { Text = label, AutoSize = false, Width = Px(100), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
+                TrackBar tb = new TrackBar { Minimum = min, Maximum = max, Value = Math.Max(min, Math.Min(max, val)), TickStyle = TickStyle.None, AutoSize = false, Width = Px(160), Height = Px(30), Location = new Point(Px(100), Px(2)), BackColor = BG };
+                Label lv = new Label { Text = fmt(tb.Value), AutoSize = false, Width = Px(110), Height = Px(28), Location = new Point(Px(262), Px(3)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+                tb.ValueChanged += (s2, e2) => { set(tb.Value); lv.Text = fmt(tb.Value); if (!loading) SaveSettings(); };
+                row.Controls.Add(tb); row.Controls.Add(lv); gFix0.Controls.Add(row);
+                return tb;
+            };
+            srow("Jumbo rate", 1, 200, (int)sim.JumboRate, v => v + " Hz", v => { sim.JumboRate = v; });
+            srow("Jumbo carries", 2, 250, sim.JumboN, v => { int b = Sim.JumboBytes(v), pc = Sim.Pieces(b); return v + " updates" + (pc > 1 ? " (" + pc + " pieces)" : ""); }, v => { sim.JumboN = v; });
+            jumboInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(4)), Font = new Font("Segoe UI", 8.5f) };
+            gFix0.Controls.Add(jumboInfo);
+            compareBtn = Btn("Compare 1 vs 2 streams");
+            compareBtn.Margin = new Padding(Px(18), Px(4), 0, 0);
+            compareBtn.Click += (s2, e2) => RunCompare();
+            gFix0.Controls.Add(compareBtn);
+            compareInfo = new Label { AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(4), 0, Px(8)) };
+            gFix0.Controls.Add(compareInfo);
+        }
         side.Controls.Add(gFix0);
 
         // fixes for Me vs Server
@@ -1476,6 +1543,9 @@ class MainForm : Form
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
                 if (k == "overclock") { overclock = on; continue; }
                 if (k == "multicore") { Sim.MultiCore = on; continue; }
+                if (k == "dual") { sim.Dual = on; continue; }
+                if (k == "jumborate" && int.TryParse(v, out iv)) { sim.JumboRate = Math.Max(1, Math.Min(200, iv)); continue; }
+                if (k == "jumbon" && int.TryParse(v, out iv)) { sim.JumboN = Math.Max(2, Math.Min(250, iv)); continue; }
                 double dv;
                 if (k == "momentum" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Momentum = Math.Max(0, Math.Min(1, dv)); continue; }
                 if (k == "bounce" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Bounce = Math.Max(0, Math.Min(1, dv)); continue; }
@@ -1520,6 +1590,9 @@ class MainForm : Form
             lines.Add("driftdir=" + sim.DriftDir);
             lines.Add("overclock=" + (overclock ? "1" : "0"));
             lines.Add("multicore=" + (Sim.MultiCore ? "1" : "0"));
+            lines.Add("dual=" + (sim.Dual ? "1" : "0"));
+            lines.Add("jumborate=" + (int)sim.JumboRate);
+            lines.Add("jumbon=" + sim.JumboN);
             lines.Add("momentum=" + sim.Momentum.ToString(CultureInfo.InvariantCulture));
             lines.Add("bounce=" + sim.Bounce.ToString(CultureInfo.InvariantCulture));
             lines.Add("mywave=" + WaveToText("").Replace("\r\n", "|").Replace("\n", "|"));
@@ -1614,6 +1687,49 @@ class MainForm : Form
             else { acc2 = 0; frameAcc = 0; }
             Thread.Sleep(1);
         }
+    }
+
+    // runs several simulations at once, spread across all cores: half with one stream, half with two
+    void RunCompare()
+    {
+        Sim template; lock (simLock) template = sim.CopySettings(1);
+        int runs = Math.Max(12, Math.Min(32, Environment.ProcessorCount * 4)) / 2 * 2;
+        compareBtn.Enabled = false;
+        compareInfo.Text = "Running " + runs + " simulations (60 s each) on " + Environment.ProcessorCount + " cores...";
+        Thread th = new Thread(() =>
+        {
+            Stopwatch w = Stopwatch.StartNew();
+            double[] err = new double[runs], naive = new double[runs];
+            Parallel.For(0, runs, i =>
+            {
+                Sim s = template.CopySettings(1000 + i * 7919);
+                s.Dual = i % 2 == 1;
+                double f = 0, nv = 0; int n = 0;
+                for (int k = 0; k < 30000; k++)
+                {
+                    s.Step(2);
+                    if (k % 8 == 0) { s.Frame(16); if (k > 2500 && s.Samples.Count > 0) { Sample x = s.Samples[s.Samples.Count - 1]; f += x.F; nv += x.N; n++; } }
+                }
+                err[i] = n > 0 ? f / n : 0; naive[i] = n > 0 ? nv / n : 0;
+            });
+            double one = 0, two = 0; for (int i = 0; i < runs; i++) { if (i % 2 == 1) two += err[i]; else one += err[i]; }
+            one /= runs / 2; two /= runs / 2;
+            double secs = w.Elapsed.TotalSeconds;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    compareBtn.Enabled = true;
+                    double gain = one > 0 ? (1 - two / one) * 100 : 0;
+                    compareInfo.ForeColor = gain > 2 ? Color.FromArgb(80, 200, 120) : gain < -2 ? RedC : Ink;
+                    compareInfo.Text = "1 stream: " + one.ToString("0.0", CultureInfo.InvariantCulture) + " ms   |   2 streams: " + two.ToString("0.0", CultureInfo.InvariantCulture) + " ms\r\n"
+                        + (Math.Abs(gain) <= 2 ? "About the same." : gain > 0 ? "Two streams are " + gain.ToString("0") + "% better." : "Two streams are " + (-gain).ToString("0") + "% worse.")
+                        + "  (" + runs + " runs on " + Environment.ProcessorCount + " cores in " + secs.ToString("0.0", CultureInfo.InvariantCulture) + " s)";
+                }));
+            }
+            catch { }
+        });
+        th.IsBackground = true; th.Start();
     }
 
     void ResetSim(bool both)
@@ -2004,6 +2120,9 @@ class MainForm : Form
         nAvg.Text = Math.Round(na) + " ms"; nP95.Text = "worst 5%: " + Math.Round(n[(int)(n.Count * 0.95)]) + " ms";
         fAvg.Text = Math.Round(fa) + " ms"; fP95.Text = "worst 5%: " + Math.Round(f[(int)(f.Count * 0.95)]) + " ms";
         gain.Text = Math.Round(g * 100) + "%";
+        if (jumboInfo != null)
+            jumboInfo.Text = !sim.Dual ? "Dual sender is off." : "Jumbo packets: " + Sim.JumboBytes(sim.JumboN) + " bytes each, " + sim.JumboSent + " sent, " + sim.JumboLost + " lost (" +
+                (sim.JumboSent > 0 ? (100.0 * sim.JumboLost / sim.JumboSent).ToString("0", CultureInfo.InvariantCulture) : "0") + "%). Updates that arrived first by jumbo: " + sim.JumboFirst + ".";
         if (driftNow != null) driftNow.Text = sim.DriftMode == 0 ? "" : "Random drift right now: " + sim.CurDrift.ToString("+0;-0;0", CultureInfo.InvariantCulture) + " ms/s (new value " + Sim.DriftModeNames[sim.DriftMode].ToLower() + ")";
         if (predInfo != null)
         {
