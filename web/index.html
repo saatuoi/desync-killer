@@ -74,6 +74,8 @@ input[type=range]{width:100%;accent-color:var(--red);height:32px}
     .pinfo{font-size:13px;color:var(--grey);margin:6px 0 0;min-height:1.4em}
     </style>
     <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"></select></label><label>Saatuoi wave changes shape every <select id="pseg"></select></label><label>Flip <select id="pflip"></select></label><label>Distortion <select id="pdist"></select></label></div>
+    <div class="pick"><label>Momentum <input type="range" id="pmom" min="0" max="100" step="1" style="width:150px;accent-color:#e4002b"> <output id="omom"></output></label><label>Bounce <input type="range" id="pbounce" min="0" max="100" step="1" style="width:150px;accent-color:#e4002b"> <output id="obounce"></output></label></div>
+    <p class="pinfo">Momentum: how heavy the player is (100% = about 0.4 s to reach a new speed). Bounce: how much they overshoot and wobble.</p>
     <p class="pinfo" id="pinfo"></p>
     <div class="acts">
       <button id="measure">Measure my connection</button>
@@ -212,6 +214,10 @@ $('pdriftdir').addEventListener('change',e=>{PM.driftDir=+e.target.value;save()}
 $('pdrift').addEventListener('change',e=>{PM.driftMode=+e.target.value;save()});
 $('pdist').innerHTML=DISTS.map((x,i)=>`<option value="${i}">${x}</option>`).join('');$('pdist').value=String(PM.dist??1);
 $('pdist').addEventListener('change',e=>{PM.dist=+e.target.value;save()});
+for(const [id,key] of [['pmom','mom'],['pbounce','bounce']]){
+ const el=$(id),out=$('o'+id.slice(1));el.value=String(Math.round((PM[key]||0)*100));out.textContent=el.value+'%';
+ el.addEventListener('input',e=>{PM[key]=+e.target.value/100;out.textContent=e.target.value+'%';save()});
+}
 $('pflip').addEventListener('change',e=>{PM.flip=+e.target.value;save()});
 $('pseg').addEventListener('change',e=>{PM.seg=+e.target.value;save();reset()});
 $('pmode').value=String(PM.mode);$('pmove').value=String(PM.move);
@@ -227,6 +233,7 @@ let t,th,ev,seq,hist,nextSend,nextPing,nv,fx,samples,hist2,paused=false;
 const NM=6,ADAPT=6,GD=10;
 const CUSTOM=12,MIX=13;
 let driftAcc=0,curDrift=0,driftUntil=0; // clock drift state
+let momW=0,momA=0; // momentum state
 let recv,ageEst,err,chosen,curW,curA,dTarget,dUntil,stepLv,stepUntil,shape,lastFit,segIdx,segStart,segLen,mixStep=0,mixStepUntil=0,glitchVal=0,glitchUntil=0;
 function reset(){
  t=0;th=0;ev=[];seq=0;hist=[];nextSend=0;nextPing=0;
@@ -234,11 +241,12 @@ function reset(){
  fx={latest:null,prev:null,off:0,pings:[],corr:0,lastTarget:null,disp:0,jumps:[]};
  samples=[];
  driftAcc=0;driftUntil=0;curDrift=P.drift;
- recv=[];ageEst=100;err=[0,0,0,0,0,0];segIdx=0;segStart=0;segLen=0;chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;stepLv=W;stepUntil=0;shape={ok:false};lastFit=-1e9;
+ recv=[];ageEst=100;err=[0,0,0,0,0,0];segIdx=0;segStart=0;segLen=0;chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;stepLv=W;stepUntil=0;momW=W;momA=0;shape={ok:false};lastFit=-1e9;
 }
 reset();
-const hostW=()=>PM.move===0?omega(t):curW;
-const hostA=()=>PM.move===0?(omega(t+1)-omega(t-1))/2:curA;
+// momentum: the player is pulled toward the wave's speed like a weight on a spring
+const hostW=()=>PM.mom>0?momW:PM.move===0?omega(t):curW;
+const hostA=()=>PM.mom>0?momA:PM.move===0?(omega(t+1)-omega(t-1))/2:curA;
 function shapeTarget(x){ // the speed each wave shape asks for (one cycle per second unless noted)
  const ph=(x/1000)%1,S=v=>W*(0.4+1.5*v);
  switch(PM.move){
@@ -440,6 +448,7 @@ function step(h){
  if(!PM.driftMode)curDrift=P.drift;
  else if(t>=driftUntil){const r=Math.random();curDrift=PM.driftDir===1?r*60:PM.driftDir===2?-r*60:(2*r-1)*60;driftUntil=t+DRIFT_EVERY[PM.driftMode]}
  driftAcc+=curDrift*h/1000;
+ const th0=th;
  if(PM.move===0)th+=omega(t)*h;
  else if(PM.move===CUSTOM||PM.move===MIX)stepCustom(h);
  else{
@@ -453,6 +462,11 @@ function step(h){
   }
   const nw=curW+(target-curW)*(1-Math.exp(-h/tau));curA=(nw-curW)/h;curW=nw;th+=curW*h;
  }
+ if(PM.mom>0){
+  const waveW=(th-th0)/h;th=th0;                         // the speed the wave asks for this step
+  const tauM=10+PM.mom*390,zeta=1-0.7*(PM.bounce||0),wn=2.15/tauM,hs=h/4; // 100% = ~0.4 s to reach a new speed
+  for(let i=0;i<4;i++){momA+=(wn*wn*(waveW-momW)-2*zeta*wn*momA)*hs;momW+=momA*hs;th+=momW*hs}
+ }else{momW=hostW();momA=0}
  while(t>=nextSend){hostSend(nextSend);nextSend+=1000/P.rate}
  while(t>=nextPing){ping();nextPing+=500}
  while(ev.length&&ev[0].when<=t)popEv().fn();

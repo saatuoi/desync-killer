@@ -22,7 +22,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyVersion("3.1.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2; public bool Wave; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -117,15 +117,19 @@ class Sim
         NvTh = 0; NvOk = false; Latest = null; fxOff = 0; pings = new List<PingS>(); corr = 0; lastTarget = null;
         Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
         recv = new List<Snap>(); ageEst = 100; for (int i = 0; i < NM; i++) Err[i] = 0;
-        curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0; stepLevel = W; stepUntil = 0;
+        curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0; stepLevel = W; stepUntil = 0; momW = W; momA = 0;
         SegIdx = 0; segStart = 0; segLen = 0;
         ShapeOK = false; ShapeName = ""; grid = null; lastFit = -1e9;
         driftAcc = 0; curDrift = Drift; driftUntil = 0; fxC = 0; fxSlope = 0;
     }
 
     public static double Omega(double t) { return W * (1 + 0.6 * Math.Sin(t * 0.0013) + 0.35 * Math.Sin(t * 0.0037 + 1)); }
-    public double HostW() { return Move == 0 ? Omega(T) : curW; }
-    double HostA() { return Move == 0 ? (Omega(T + 1) - Omega(T - 1)) / 2 : curA; }
+    public double HostW() { return Momentum > 0 ? momW : Move == 0 ? Omega(T) : curW; }
+    double HostA() { return Momentum > 0 ? momA : Move == 0 ? (Omega(T + 1) - Omega(T - 1)) / 2 : curA; }
+
+    // momentum: the player is pulled toward the wave's speed like a weight on a spring
+    public double Momentum, Bounce;  // 0..1: how heavy (0 = instant, 1 = ~0.4 s to catch up), how springy (0 = settles, 1 = wobbles)
+    double momW, momA;
 
     // the speed each wave shape asks for at time t (one cycle per second unless noted)
     double ShapeTarget(double t)
@@ -553,6 +557,7 @@ class Sim
             driftUntil = T + DriftEvery[DriftMode];
         }
         driftAcc += curDrift * h / 1000;
+        double th0 = Th;
         if (Move == 0) Th += Omega(T) * h;
         else if (Move == CUSTOM || Move == MIX) StepCustom(h);
         else
@@ -582,6 +587,20 @@ class Sim
             curA = (nw - curW) / h; curW = nw;
             Th += curW * h;
         }
+        if (Momentum > 0)
+        {
+            double waveW = (Th - th0) / h; Th = th0;          // the speed the wave asks for this step
+            double tauM = 10 + Momentum * 390;                  // time to get ~63% of the way to a new speed, ms (0.4 s at 100%)
+            double zeta = 1 - 0.7 * Bounce, wn = 2.15 / tauM;   // zeta 1 = no overshoot, 0.3 = springy (about a third of overshoot)
+            int sub = 4; double hs = h / sub;
+            for (int i = 0; i < sub; i++)
+            {
+                momA += (wn * wn * (waveW - momW) - 2 * zeta * wn * momA) * hs;
+                momW += momA * hs;
+                Th += momW * hs;
+            }
+        }
+        else { momW = HostW(); momA = 0; }
         while (T >= nextSend) { HostSend(nextSend); nextSend += 1000 / Rate; }
         while (T >= nextPing) { DoPing(); nextPing += 500; }
         while (ev.Count > 0 && ev.NextWhen <= T) ev.Pop().Fn();
@@ -896,6 +915,7 @@ class MainForm : Form
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
     Control view0, view1, view2, view3, viewSet, viewWave;
+    TrackBar momBar, bounceBar;
     ComboBox moveCombo; bool refreshingMoves; const string SavedPrefix = "Saved wave: ";
     Label predInfo, driftNow;
     bool overclock; // unlocks send rates above 8000 Hz, up to 32,000 Hz
@@ -909,7 +929,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "3.0";
+    const string AppVersion = "3.1";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1224,6 +1244,20 @@ class MainForm : Form
                 pick("Saatuoi wave", Sim.SegSpeeds, sim.SegSpeed, v => { lock (simLock) { sim.SegSpeed = v; sim.Reset(); acc = 0; } });
                 pick("Flip", Sim.FlipNames, sim.Flip, v => { sim.Flip = v; });
                 pick("Distortion", Sim.DistNames, sim.Dist, v => { sim.Dist = v; });
+                Func<string, double, Action<double>, TrackBar> pct = (label, val, set) =>
+                {
+                    Panel row = new Panel { Width = W - Px(20), Height = Px(34), Margin = new Padding(Px(18), 0, 0, Px(2)) };
+                    row.Controls.Add(new Label { Text = label, AutoSize = false, Width = Px(100), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
+                    TrackBar tb = new TrackBar { Minimum = 0, Maximum = 100, Value = (int)Math.Round(val * 100), TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(30), Location = new Point(Px(100), Px(2)), BackColor = BG };
+                    Label lv = new Label { Text = tb.Value + "%", AutoSize = false, Width = Px(60), Height = Px(28), Location = new Point(Px(292), Px(3)), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+                    tb.ValueChanged += (s2, e2) => { set(tb.Value / 100.0); lv.Text = tb.Value + "%"; if (!loading) SaveSettings(); };
+                    row.Controls.Add(tb); row.Controls.Add(lv);
+                    gFix0.Controls.Add(row);
+                    return tb;
+                };
+                momBar = pct("Momentum", sim.Momentum, v => { sim.Momentum = v; });
+                bounceBar = pct("Bounce", sim.Bounce, v => { sim.Bounce = v; });
+                gFix0.Controls.Add(new Label { Text = "Momentum: how heavy the player is (100% = about 0.4 s to reach a new speed). Bounce: how much they overshoot and wobble.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), 0, 0, Px(4)), Font = new Font("Segoe UI", 8.5f) });
                 predInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(20), 0), Margin = new Padding(Px(18), Px(2), 0, Px(6)), Font = new Font("Segoe UI", 8.5f) };
                 gFix0.Controls.Add(predInfo);
             }
@@ -1429,6 +1463,9 @@ class MainForm : Form
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
                 if (k == "overclock") { overclock = on; continue; }
                 if (k == "multicore") { Sim.MultiCore = on; continue; }
+                double dv;
+                if (k == "momentum" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Momentum = Math.Max(0, Math.Min(1, dv)); continue; }
+                if (k == "bounce" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Bounce = Math.Max(0, Math.Min(1, dv)); continue; }
                 if (k == "mywave") { WaveFromText(v.Replace("|", "\n")); continue; }
                 if (k == "driftdir" && int.TryParse(v, out iv)) { sim.DriftDir = Math.Max(0, Math.Min(2, iv)); continue; }
                 if (k == "driftmode" && int.TryParse(v, out iv)) { sim.DriftMode = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, iv)); continue; }
@@ -1470,6 +1507,8 @@ class MainForm : Form
             lines.Add("driftdir=" + sim.DriftDir);
             lines.Add("overclock=" + (overclock ? "1" : "0"));
             lines.Add("multicore=" + (Sim.MultiCore ? "1" : "0"));
+            lines.Add("momentum=" + sim.Momentum.ToString(CultureInfo.InvariantCulture));
+            lines.Add("bounce=" + sim.Bounce.ToString(CultureInfo.InvariantCulture));
             lines.Add("mywave=" + WaveToText("").Replace("\r\n", "|").Replace("\n", "|"));
             File.WriteAllLines(settingsPath, lines.ToArray());
         }
@@ -2232,6 +2271,7 @@ class MainForm : Form
         if (name.Length > 0) L.Add("name=" + name);
         L.Add("freq=" + wFreq.ToString(CultureInfo.InvariantCulture));
         L.Add("smooth=" + wSmooth.ToString(CultureInfo.InvariantCulture));
+        if (name.Length > 0) { L.Add("momentum=" + sim.Momentum.ToString(CultureInfo.InvariantCulture)); L.Add("bounce=" + sim.Bounce.ToString(CultureInfo.InvariantCulture)); }
         foreach (PointF q in wpts) L.Add("p=" + q.X.ToString("0.####", CultureInfo.InvariantCulture) + "," + q.Y.ToString("0.####", CultureInfo.InvariantCulture));
         return string.Join("\r\n", L.ToArray());
     }
@@ -2245,6 +2285,8 @@ class MainForm : Form
             string k = line.Substring(0, eq), v = line.Substring(eq + 1); double d;
             if (k == "freq" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) wFreq = Math.Max(0.1, Math.Min(20, d));
             else if (k == "smooth" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) wSmooth = Math.Max(0, Math.Min(1, d));
+            else if (k == "momentum" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) { sim.Momentum = Math.Max(0, Math.Min(1, d)); if (momBar != null) momBar.Value = (int)Math.Round(sim.Momentum * 100); }
+            else if (k == "bounce" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) { sim.Bounce = Math.Max(0, Math.Min(1, d)); if (bounceBar != null) bounceBar.Value = (int)Math.Round(sim.Bounce * 100); }
             else if (k == "p" && wpts.Count < MaxPoints)
             {
                 string[] xy = v.Split(','); double x, y;
