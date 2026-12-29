@@ -10,7 +10,9 @@ using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyVersion("3.3.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD; public bool Wave, Dec; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -924,7 +926,7 @@ class MainForm : Form
     int mode;
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
-    Control view0, view1, view2, view3, viewSet, viewWave;
+    Control view0, view1, view2, view3, viewSet, viewWave, viewDns;
     TrackBar momBar, bounceBar;
     ComboBox moveCombo; bool refreshingMoves; const string SavedPrefix = "Saved wave: ";
     Label predInfo, driftNow;
@@ -939,7 +941,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "3.2";
+    const string AppVersion = "3.3";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -982,8 +984,8 @@ class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         Panel host = new Panel { Dock = DockStyle.Fill };
-        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3(); viewSet = BuildViewSettings(); viewWave = BuildViewWave();
-        views = new Control[] { view0, view1, view2, viewSet, view3, viewWave };
+        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3(); viewSet = BuildViewSettings(); viewWave = BuildViewWave(); viewDns = BuildViewDns();
+        views = new Control[] { view0, view1, view2, viewSet, view3, viewWave, viewDns };
         foreach (Control c in views) host.Controls.Add(c);
         root.Controls.Add(host, 0, 0);
 
@@ -997,9 +999,9 @@ class MainForm : Form
         header.Paint += (s, e) => { using (SolidBrush b = new SolidBrush(RedC)) e.Graphics.FillRectangle(b, 0, 0, header.Width, Px(4)); };
         Label title = new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true, Location = new Point(Px(14), Px(12)) };
         FlowLayoutPanel tabs = new FlowLayoutPanel { AutoSize = true, Location = new Point(Px(18), Px(56)), WrapContents = false };
-        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "Settings", "About", "Wave creator" };
-        int[] order = { 0, 1, 2, 5, 3, 4 }; // tab order on screen
-        modeBtns = new Button[6];
+        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "Settings", "About", "Wave creator", "DNS changer" };
+        int[] order = { 0, 1, 2, 5, 6, 3, 4 }; // tab order on screen
+        modeBtns = new Button[7];
         foreach (int i in order)
         {
             int idx = i;
@@ -1015,7 +1017,7 @@ class MainForm : Form
         Controls.Add(header);
 
         SyncUI();
-        SetMode(Math.Max(0, Math.Min(5, Program.StartMode)));
+        SetMode(Math.Max(0, Math.Min(6, Program.StartMode)));
         timer.Interval = 15;
         timer.Tick += Tick;
         timer.Start();
@@ -2230,6 +2232,222 @@ class MainForm : Form
     }
 
     // ---------- settings tab ----------
+    // ---------- DNS changer: one DNS server at a time, for the whole PC ----------
+    class DnsChoice { public string Name, V4, V6, Note; public RadioButton Rb; public Label Speed; }
+    readonly List<DnsChoice> dnsChoices = new List<DnsChoice>();
+    Label dnsNow, dnsStatus; TextBox dnsCustom; Button dnsApply, dnsTest;
+
+    // the network adapters in use: up, not loopback or tunnel, with a gateway
+    static List<NetworkInterface> ActiveAdapters()
+    {
+        List<NetworkInterface> o = new List<NetworkInterface>();
+        try
+        {
+            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                bool gw = false;
+                foreach (GatewayIPAddressInformation g in ni.GetIPProperties().GatewayAddresses) if (!g.Address.Equals(IPAddress.Any) && !g.Address.Equals(IPAddress.IPv6Any)) gw = true;
+                if (gw) o.Add(ni);
+            }
+        }
+        catch { }
+        return o;
+    }
+
+    void RefreshDnsNow()
+    {
+        List<NetworkInterface> ads = ActiveAdapters();
+        if (ads.Count == 0) { dnsNow.Text = "No active network found. Connect to Wi-Fi or Ethernet first."; return; }
+        List<string> parts = new List<string>();
+        foreach (NetworkInterface ni in ads)
+        {
+            List<string> d = new List<string>();
+            try { foreach (IPAddress a in ni.GetIPProperties().DnsAddresses) d.Add(a.ToString()); } catch { }
+            parts.Add(ni.Name + " (" + ni.Description + ")  -  DNS now: " + (d.Count > 0 ? string.Join(", ", d.ToArray()) : "none"));
+        }
+        dnsNow.Text = string.Join("\r\n", parts.ToArray());
+    }
+
+    // time one DNS lookup (a standard question for www.roblox.com over UDP), in ms; -1 if no answer
+    public static double DnsQueryMs(IPAddress server, int port, string host, int timeoutMs)
+    {
+        try
+        {
+            List<byte> q = new List<byte>();
+            ushort id = (ushort)new Random().Next(1, 65535);
+            q.Add((byte)(id >> 8)); q.Add((byte)id); q.Add(0x01); q.Add(0x00); q.Add(0); q.Add(1); q.Add(0); q.Add(0); q.Add(0); q.Add(0); q.Add(0); q.Add(0);
+            foreach (string label in host.Split('.')) { q.Add((byte)label.Length); q.AddRange(Encoding.ASCII.GetBytes(label)); }
+            q.Add(0); q.Add(0); q.Add(1); q.Add(0); q.Add(1);
+            using (UdpClient u = new UdpClient(server.AddressFamily))
+            {
+                u.Client.ReceiveTimeout = timeoutMs;
+                Stopwatch w = Stopwatch.StartNew();
+                u.Send(q.ToArray(), q.Count, new IPEndPoint(server, port));
+                IPEndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                while (w.ElapsedMilliseconds < timeoutMs)
+                {
+                    byte[] r = u.Receive(ref from);
+                    if (r.Length >= 12 && r[0] == (byte)(id >> 8) && r[1] == (byte)id && (r[2] & 0x80) != 0) return w.Elapsed.TotalMilliseconds;
+                }
+            }
+        }
+        catch { }
+        return -1;
+    }
+
+    void TestDnsSpeed()
+    {
+        dnsTest.Enabled = false; dnsStatus.Text = "Testing... each server gets 5 lookups.";
+        List<KeyValuePair<DnsChoice, IPAddress>> jobs = new List<KeyValuePair<DnsChoice, IPAddress>>();
+        foreach (DnsChoice c in dnsChoices)
+        {
+            string addr = c.Name == "Custom" ? dnsCustom.Text.Trim() : c.V4;
+            IPAddress ip;
+            if (addr != null && IPAddress.TryParse(addr, out ip)) { jobs.Add(new KeyValuePair<DnsChoice, IPAddress>(c, ip)); c.Speed.Text = "testing..."; }
+            else if (c.Name != "Automatic") c.Speed.Text = "";
+        }
+        // Automatic: test the DNS the PC uses now
+        foreach (NetworkInterface ni in ActiveAdapters())
+        {
+            try { foreach (IPAddress a in ni.GetIPProperties().DnsAddresses) if (a.AddressFamily == AddressFamily.InterNetwork) { jobs.Insert(0, new KeyValuePair<DnsChoice, IPAddress>(dnsChoices[0], a)); dnsChoices[0].Speed.Text = "testing..."; goto found; } } catch { }
+        }
+        found:
+        Thread th = new Thread(() =>
+        {
+            Dictionary<DnsChoice, double> res = new Dictionary<DnsChoice, double>();
+            foreach (KeyValuePair<DnsChoice, IPAddress> j in jobs)
+            {
+                if (res.ContainsKey(j.Key)) continue;
+                List<double> t = new List<double>();
+                for (int i = 0; i < 5; i++) { double ms = DnsQueryMs(j.Value, 53, i % 2 == 0 ? "www.roblox.com" : "www.google.com", 1000); if (ms >= 0) t.Add(ms); }
+                t.Sort();
+                res[j.Key] = t.Count >= 2 ? t[t.Count / 2] : -1;
+                DnsChoice ch = j.Key; double v = res[ch];
+                try { BeginInvoke((Action)(() => ch.Speed.Text = v < 0 ? "no answer" : Math.Round(v) + " ms")); } catch { }
+            }
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    dnsTest.Enabled = true;
+                    DnsChoice best = null;
+                    foreach (KeyValuePair<DnsChoice, double> kv in res) if (kv.Value >= 0 && (best == null || kv.Value < res[best])) best = kv.Key;
+                    foreach (DnsChoice c in dnsChoices) c.Speed.ForeColor = c == best ? RedC : Grey;
+                    dnsStatus.Text = best == null ? "No server answered. Your network may block outside DNS." : "Fastest here: " + best.Name + " (" + Math.Round(res[best]) + " ms). Lower is better.";
+                }));
+            }
+            catch { }
+        });
+        th.IsBackground = true; th.Start();
+    }
+
+    // the Windows commands that set one DNS server (or Automatic) on each adapter, then clear the DNS cache
+    public static List<string> DnsCommands(List<string> adapters, bool automatic, string v4, string v6)
+    {
+        List<string> cmds = new List<string>();
+        foreach (string a in adapters)
+        {
+            string n = a.Replace("\"", "");
+            if (automatic)
+            {
+                cmds.Add("netsh interface ipv4 set dnsservers name=\"" + n + "\" source=dhcp");
+                cmds.Add("netsh interface ipv6 set dnsservers name=\"" + n + "\" source=dhcp");
+                continue;
+            }
+            cmds.Add(v4 != null ? "netsh interface ipv4 set dnsservers name=\"" + n + "\" source=static address=" + v4 + " register=primary validate=no"
+                                : "netsh interface ipv4 set dnsservers name=\"" + n + "\" source=dhcp");
+            cmds.Add(v6 != null ? "netsh interface ipv6 set dnsservers name=\"" + n + "\" source=static address=" + v6 + " register=primary validate=no"
+                                : "netsh interface ipv6 set dnsservers name=\"" + n + "\" source=dhcp");
+        }
+        cmds.Add("ipconfig /flushdns");
+        return cmds;
+    }
+
+    void ApplyDns()
+    {
+        DnsChoice c = null;
+        foreach (DnsChoice d in dnsChoices) if (d.Rb.Checked) c = d;
+        if (c == null) { dnsStatus.Text = "Pick one DNS first."; return; }
+        List<NetworkInterface> ads = ActiveAdapters();
+        if (ads.Count == 0) { dnsStatus.Text = "No active network found."; return; }
+        string v4 = c.V4, v6 = c.V6;
+        if (c.Name == "Custom")
+        {
+            IPAddress ip;
+            if (!IPAddress.TryParse(dnsCustom.Text.Trim(), out ip)) { dnsStatus.Text = "That custom address isn't valid. Example: 1.0.0.1"; return; }
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6) { v4 = null; v6 = ip.ToString(); } else { v4 = ip.ToString(); v6 = null; }
+        }
+        List<string> names = new List<string>(); foreach (NetworkInterface ni in ads) names.Add(ni.Name);
+        List<string> cmds = DnsCommands(names, c.Name == "Automatic", v4, v6);
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c " + string.Join(" & ", cmds.ToArray())) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
+            using (Process pr = Process.Start(psi)) { pr.WaitForExit(15000); }
+            RefreshDnsNow();
+            dnsStatus.Text = c.Name == "Automatic" ? "Back to Automatic: your router or internet provider's DNS." : "Done: every app now uses " + c.Name + (c.Name == "Custom" ? " (" + (v4 ?? v6) + ")" : "") + ". The DNS cache was cleared too.";
+            SaveSettings();
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            dnsStatus.Text = ex.NativeErrorCode == 1223 ? "Not changed: Windows needs admin permission to change DNS, and the request was declined." : "Couldn't change DNS: " + ex.Message;
+        }
+        catch (Exception ex) { dnsStatus.Text = "Couldn't change DNS: " + ex.Message; }
+    }
+
+    Control BuildViewDns()
+    {
+        FlowLayoutPanel v = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(4), Px(12), 0, Px(16)) };
+        int W = Px(720);
+        v.Controls.Add(new Label { Text = "DNS changer", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true });
+        v.Controls.Add(new Label { Text = "Picks the one DNS server your whole PC uses, for every app. DNS turns names like roblox.com into addresses. It can make websites and game logins start a little faster, but it does not change ping, lag or rubber-banding inside a match.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(2), Px(4), 0, Px(10)) });
+        dnsNow = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(Px(2), 0, 0, Px(4)) };
+        v.Controls.Add(dnsNow);
+        Button refresh = Btn("Refresh"); refresh.FlatAppearance.BorderSize = 1; refresh.Click += (s, e) => RefreshDnsNow();
+        v.Controls.Add(refresh);
+
+        v.Controls.Add(new Label { Text = "Choose one", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(14), 0, Px(4)) });
+        string[,] presets = {
+            { "Automatic", "", "", "Your router or internet provider (the Windows default)" },
+            { "Cloudflare", "1.1.1.1", "2606:4700:4700::1111", "Fast, privacy-focused" },
+            { "Google", "8.8.8.8", "2001:4860:4860::8888", "Fast and reliable" },
+            { "Quad9", "9.9.9.9", "2620:fe::fe", "Blocks known malicious sites" },
+            { "OpenDNS", "208.67.222.222", "2620:119:35::35", "By Cisco, optional filtering" },
+            { "Custom", "", "", "Any DNS address you type" } };
+        Panel group = new Panel { Width = W, Height = Px(44) * 6 + Px(6), Margin = new Padding(0) };
+        for (int i = 0; i < 6; i++)
+        {
+            DnsChoice c = new DnsChoice { Name = presets[i, 0], V4 = presets[i, 1].Length > 0 ? presets[i, 1] : null, V6 = presets[i, 2].Length > 0 ? presets[i, 2] : null, Note = presets[i, 3] };
+            int y = Px(44) * i;
+            c.Rb = new RadioButton { Text = c.Name + (c.V4 != null ? "   " + c.V4 : ""), Font = new Font("Segoe UI", 11f, FontStyle.Bold), AutoSize = true, Location = new Point(0, y + Px(4)), Cursor = Cursors.Hand, Checked = i == 0 };
+            group.Controls.Add(c.Rb);
+            if (c.Name == "Custom")
+            {
+                dnsCustom = new TextBox { Width = Px(200), Location = new Point(Px(120), y + Px(4)), Font = new Font("Segoe UI", 10.5f), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
+                DnsChoice cc = c; dnsCustom.Enter += (s, e) => cc.Rb.Checked = true;
+                group.Controls.Add(dnsCustom);
+            }
+            group.Controls.Add(new Label { Text = c.Note, ForeColor = Grey, AutoSize = true, Location = new Point(Px(340), y + Px(8)) });
+            c.Speed = new Label { Text = "", ForeColor = Grey, AutoSize = false, Width = Px(90), TextAlign = ContentAlignment.MiddleRight, Location = new Point(W - Px(100), y + Px(6)), Font = new Font("Segoe UI", 10f, FontStyle.Bold) };
+            group.Controls.Add(c.Speed);
+            dnsChoices.Add(c);
+        }
+        v.Controls.Add(group);
+
+        FlowLayoutPanel row = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, Px(8), 0, 0) };
+        dnsTest = Btn("Test speed"); dnsTest.FlatAppearance.BorderSize = 1; dnsTest.Click += (s, e) => TestDnsSpeed();
+        dnsApply = Btn("Apply to all apps"); dnsApply.BackColor = RedC; dnsApply.ForeColor = Color.White; dnsApply.FlatAppearance.BorderColor = RedC;
+        dnsApply.Click += (s, e) => ApplyDns();
+        row.Controls.Add(dnsTest); row.Controls.Add(dnsApply);
+        v.Controls.Add(row);
+        dnsStatus = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 10.5f), Margin = new Padding(Px(2), Px(8), 0, 0) };
+        v.Controls.Add(dnsStatus);
+        v.Controls.Add(new Label { Text = "Windows asks for admin permission each time you apply, because DNS is a system setting. Only one server is set, with no backup: if it ever stops answering, websites and games won't connect until you switch, so pick Automatic to undo.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(2), Px(14), 0, 0) });
+        RefreshDnsNow();
+        return v;
+    }
+
     // ---------- Wave creator ----------
     readonly List<PointF> wpts = new List<PointF>(); // x 0..1 across one cycle, y -1..1
     double wFreq = 1, wSmooth = 0.3;

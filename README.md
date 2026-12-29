@@ -17,6 +17,7 @@ It does two things:
 | **Me vs Server** | Your player ("Me") against where the server thinks you are. Play it with **WASD / arrow keys + Space** to dodge, or let the bot play. Every time the server pulls you back, a "PULLED BACK" arrow shows how far. |
 | **Rubber-band check** | Pings a real server 4 times a second for 1–10 minutes and graphs lag spikes and lost packets, then explains the likely cause in plain words. Run it *while you play*. |
 | **Wave creator** | Draw your own wave: click to add up to 50 points, drag to move them, right-click to delete. Set the **Frequency** (0.1–20 cycles per second) and **Smoothness** (sharp corners to smooth curves), watch a 3-second preview, and **name and save** it. Saved waves (`Documents\Desync Killer\Waves\*.wave`) appear in the Desync sim's Movement list by name. |
+| **DNS changer** | Sets one DNS server for the whole PC (every app): Automatic (router/ISP), Cloudflare, Google, Quad9, OpenDNS or a custom address. **Test speed** times each one so you can pick the fastest. Asks for admin permission when applying; **Automatic** undoes it. DNS can speed up website and login lookups, but it doesn't change in-match ping or rubber-banding. |
 | **Settings** | Start with Windows, run hidden in the system tray, watch your connection in the background with notifications for packet-loss bursts, and save logs. |
 | **About** | Version, links to follow my work, and the source code. |
 
