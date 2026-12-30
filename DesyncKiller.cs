@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("3.9.0.0")]
+[assembly: AssemblyVersion("4.0.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -968,7 +968,7 @@ class MainForm : Form
     static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
     static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
     static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
-    static readonly int[] SMax = { 1500, 500, 30, 120000, 2000, 50 };
+    static readonly int[] SMax = { 250, 500, 30, 120000, 2000, 50 };
     static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
 
     static readonly string[] FKey = { "sync", "stale", "pred", "red", "smooth" };
@@ -981,7 +981,7 @@ class MainForm : Form
         "Blends corrections over ~100 ms so the marker never jumps" };
 
     static readonly string[] PName = { "LAN", "Home Wi-Fi", "4G mobile", "Bad Wi-Fi", "Satellite" };
-    static readonly double[,] PVal = { { 2, 1, 0 }, { 25, 10, 1 }, { 70, 30, 2 }, { 120, 70, 8 }, { 300, 40, 3 } };
+    static readonly double[,] PVal = { { 2, 1, 0 }, { 25, 10, 1 }, { 70, 30, 2 }, { 120, 70, 8 }, { 250, 40, 3 } };
 
     readonly Sim sim = new Sim();
     float S = 1f;
@@ -1020,7 +1020,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "3.9";
+    const string AppVersion = "4.0";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1168,6 +1168,7 @@ class MainForm : Form
         int W = Px(620);
         v.Controls.Add(new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 30f, FontStyle.Bold), AutoSize = true });
         v.Controls.Add(new Label { Text = "Version " + AppVersion + "   |   made by saatuoi", ForeColor = Grey, AutoSize = true, Margin = new Padding(Px(4), 0, 0, Px(14)) });
+        v.Controls.Add(new Label { Text = "Not a cheat: Desync Killer never touches your games. It doesn't change game traffic, fake your position or add lag. The simulator only runs inside this app.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(Px(560), 0), Margin = new Padding(Px(4), 0, 0, Px(14)) });
         v.Controls.Add(new Label { Text = "A tool for seeing how network desync and rubber-banding happen, and for checking whether your own connection is the cause. Free and open source.", AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 11f), Margin = new Padding(Px(4), 0, 0, Px(6)) });
         v.Controls.Add(new Label { Text = "Follow my work", Font = new Font("Segoe UI", 15f, FontStyle.Bold), AutoSize = true, Margin = new Padding(Px(2), Px(22), 0, Px(10)) });
         for (int i = 0; i < Links.GetLength(0); i++)
@@ -1267,7 +1268,7 @@ class MainForm : Form
             {
                 if (loading) return;
                 SetVal(SKey[idx], (double)tb.Value / SScale[idx]);
-                vals[SKey[idx]].Text = Fmt(GetVal(SKey[idx]));
+                vals[SKey[idx]].Text = FmtBox(SKey[idx], GetVal(SKey[idx]));
                 if (SKey[idx] == "rate") vals["rate"].ForeColor = GetVal("rate") > 8000 ? RedC : Ink; // red = overclocked
                 SaveSettings();
             };
@@ -1522,7 +1523,9 @@ class MainForm : Form
         if (m == 1) arena.Focus();
     }
 
-    static string Fmt(double v) { return v.ToString(v % 1 == 0 ? "0" : "0.0", CultureInfo.InvariantCulture); }
+    static string Fmt(double v) { return v.ToString("0.###", CultureInfo.InvariantCulture); }
+    // latency always shows three decimals ("24.125"), everything else only as many as it needs
+    static string FmtBox(string k, double v) { return k == "lat" ? v.ToString("0.000", CultureInfo.InvariantCulture) : Fmt(v); }
 
     double GetVal(string k)
     {
@@ -1563,7 +1566,7 @@ class MainForm : Form
         {
             d *= mul;
             int mx = k == "rate" ? (overclock ? 120000 : 8000) : SMax[i];
-            d = Math.Max(SMin[i], Math.Min(mx, d));
+            d = Math.Round(Math.Max(SMin[i], Math.Min(mx, d)), 3); // boxes show three decimals at most
             if (Math.Abs(d - GetVal(k)) > 1e-9) { lock (simLock) SetVal(k, d); SaveSettings(); }
         }
         SyncUI(); // shows the value actually used (or the old one if the text wasn't a number)
@@ -1579,7 +1582,7 @@ class MainForm : Form
             double v = Math.Max(SMin[i], Math.Min(mx, GetVal(SKey[i])));
             SetVal(SKey[i], v);
             bars[SKey[i]].Value = (int)Math.Round(v * SScale[i]);
-            vals[SKey[i]].Text = Fmt(v);
+            vals[SKey[i]].Text = FmtBox(SKey[i], v);
             if (SKey[i] == "rate") vals["rate"].ForeColor = v > 8000 ? RedC : Ink; // red = overclocked
         }
         foreach (string k in FKey) checks[k].Checked = GetFix(k);
@@ -2299,7 +2302,7 @@ class MainForm : Form
         rows.Add(new[] { "Desync removed", liveOk ? (liveGain * 100).ToString("0", ic) + "%" : "-", "" });
         rows.Add(new[] { "At 0 ms", liveOk ? liveZero.ToString("0", ic) + "% of time" : "-", "" });
         rows.Add(null);
-        rows.Add(new[] { "Latency", Fmt(sim.Lat) + " ms" + (sim.MinDelay < 0.5 ? " (min " + sim.MinDelay.ToString(ic) + ")" : ""), sim.MinDelay < 0.5 ? "r" : "g" });
+        rows.Add(new[] { "Latency", FmtBox("lat", sim.Lat) + " ms" + (sim.MinDelay < 0.5 ? " (min " + sim.MinDelay.ToString(ic) + ")" : ""), sim.MinDelay < 0.5 ? "r" : "g" });
         rows.Add(new[] { "Jitter", Fmt(sim.Jit) + " ms", "g" });
         rows.Add(new[] { "Packet loss", Fmt(sim.Loss) + "%", "g" });
         rows.Add(new[] { "Clock offset", Fmt(sim.Off) + " ms", "g" });
