@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("4.0.0.0")]
+[assembly: AssemblyVersion("4.1.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -296,6 +296,7 @@ class Sim
     // the fastest a packet can arrive; 0.5 ms is about as low as a real network goes, smaller values are test-only
     public static readonly double[] MinDelays = { 0.5, 0.1, 0.05, 0.01, 0 };
     public static readonly string[] MinDelayNames = { "0.5 ms (real-world)", "0.1 ms (test only)", "0.05 ms (test only)", "0.01 ms (test only)", "Instant (impossible)" };
+    public const double MinDelayMax = 10; // typed values can be anything from 0 to this
     public double MinDelay = 0.5;
     public bool Lost() { return rng.NextDouble() * 100 < Loss; }
     void At(double when, Action fn) { ev.Add(when, fn); }
@@ -1020,7 +1021,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "4.0";
+    const string AppVersion = "4.1";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1254,9 +1255,9 @@ class MainForm : Form
             int idx = i;
             Panel row = new Panel { Width = W, Height = Px(38), Margin = new Padding(0) };
             Label name = new Label { Text = SName[i], AutoSize = false, Width = Px(105), Height = Px(30), Location = new Point(0, Px(4)), TextAlign = ContentAlignment.MiddleLeft };
-            TrackBar tb = new TrackBar { Minimum = SMin[i] * SScale[i], Maximum = SMax[i] * SScale[i], TickStyle = TickStyle.None, AutoSize = false, Width = Px(190), Height = Px(32), Location = new Point(Px(105), Px(4)), BackColor = BG };
-            TextBox v = new TextBox { Width = Px(66), Location = new Point(Px(298), Px(7)), TextAlign = HorizontalAlignment.Right, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
-            Label unit = new Label { Text = SUnit[i], AutoSize = false, Width = Px(36), Height = Px(30), Location = new Point(Px(366), Px(4)), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Grey };
+            TrackBar tb = new TrackBar { Minimum = SMin[i] * SScale[i], Maximum = SMax[i] * SScale[i], TickStyle = TickStyle.None, AutoSize = false, Width = Px(184), Height = Px(32), Location = new Point(Px(105), Px(4)), BackColor = BG };
+            TextBox v = new TextBox { Width = Px(64), Location = new Point(Px(292), Px(7)), TextAlign = HorizontalAlignment.Right, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
+            Label unit = new Label { Text = SUnit[i], AutoSize = false, Width = Px(42), Height = Px(30), Location = new Point(Px(358), Px(4)), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Grey };
             // typing a value: Enter or leaving the box applies it (clamped to the slider's range), Esc puts the old value back
             v.KeyDown += (s, e) =>
             {
@@ -1298,13 +1299,50 @@ class MainForm : Form
             gNet.Controls.Add(row2);
             Panel row3 = new Panel { Width = W, Height = Px(36), Margin = new Padding(0, 0, 0, Px(4)) };
             row3.Controls.Add(new Label { Text = "Min. delay", AutoSize = false, Width = Px(105), Height = Px(28), Location = new Point(0, Px(3)), TextAlign = ContentAlignment.MiddleLeft });
-            ComboBox md = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(215), Location = new Point(Px(105), Px(3)), Font = new Font("Segoe UI", 10f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
+            ComboBox md = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Px(180), Location = new Point(Px(105), Px(3)), Font = new Font("Segoe UI", 9.5f), BackColor = Field, ForeColor = Ink, FlatStyle = FlatStyle.Flat };
             md.Items.AddRange(Sim.MinDelayNames);
-            md.SelectedIndex = Math.Max(0, Array.IndexOf(Sim.MinDelays, sim.MinDelay));
-            md.SelectedIndexChanged += (s2, e2) => { lock (simLock) sim.MinDelay = Sim.MinDelays[md.SelectedIndex]; SaveSettings(); };
-            row3.Controls.Add(md);
+            md.Items.Add("Custom (typed)");
+            TextBox mdBox = new TextBox { Width = Px(64), Location = new Point(Px(292), Px(3)), TextAlign = HorizontalAlignment.Right, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), BackColor = Field, ForeColor = Ink, BorderStyle = BorderStyle.FixedSingle };
+            bool mdBusy = false; // true while the list and box are being updated to match each other
+            Action mdShow = () =>
+            {
+                mdBusy = true;
+                int at = Array.IndexOf(Sim.MinDelays, sim.MinDelay);
+                md.SelectedIndex = at >= 0 ? at : Sim.MinDelays.Length;
+                mdBox.Text = FmtBox("lat", sim.MinDelay);
+                mdBox.ForeColor = sim.MinDelay < 0.5 ? RedC : Ink; // red = faster than a real network
+                mdBusy = false;
+            };
+            Action mdCommit = () =>
+            {
+                string t = mdBox.Text.Trim().ToLowerInvariant();
+                if (t.EndsWith("ms")) t = t.Substring(0, t.Length - 2);
+                double d;
+                if (double.TryParse(t.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d) && !double.IsNaN(d) && !double.IsInfinity(d))
+                {
+                    d = Math.Round(Math.Max(0, Math.Min(Sim.MinDelayMax, d)), 3);
+                    if (d != sim.MinDelay) { lock (simLock) sim.MinDelay = d; SaveSettings(); }
+                }
+                mdShow();
+            };
+            md.SelectedIndexChanged += (s2, e2) =>
+            {
+                if (mdBusy) return;
+                if (md.SelectedIndex >= Sim.MinDelays.Length) { mdBox.Focus(); mdBox.SelectAll(); return; } // Custom: type it in the box
+                lock (simLock) sim.MinDelay = Sim.MinDelays[md.SelectedIndex];
+                SaveSettings(); mdShow();
+            };
+            mdBox.KeyDown += (s2, e2) =>
+            {
+                if (e2.KeyCode == Keys.Enter) { mdCommit(); e2.SuppressKeyPress = true; }
+                else if (e2.KeyCode == Keys.Escape) { mdShow(); e2.SuppressKeyPress = true; }
+            };
+            mdBox.Leave += (s2, e2) => mdCommit();
+            mdShow();
+            row3.Controls.Add(md); row3.Controls.Add(mdBox);
+            row3.Controls.Add(new Label { Text = "ms", AutoSize = false, Width = Px(42), Height = Px(28), Location = new Point(Px(358), Px(1)), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Grey });
             gNet.Controls.Add(row3);
-            gNet.Controls.Add(Note("The fastest any packet can arrive. Below 0.5 ms is test-only: real networks can't get there.", W));
+            gNet.Controls.Add(Note("The fastest any packet can arrive. If Latency is lower than this, this wins. Below 0.5 ms is test-only: real networks can't get there.", W));
             driftNow = Note("", W); driftNow.Margin = new Padding(0, 0, 0, Px(4));
             gNet.Controls.Add(driftNow);
             cpuNow = Note("Simulation CPU: measuring...", W); cpuNow.Margin = new Padding(0, 0, 0, Px(4));
@@ -1631,7 +1669,7 @@ class MainForm : Form
                 if (k == "momentum" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Momentum = Math.Max(0, Math.Min(1, dv)); continue; }
                 if (k == "bounce" && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv)) { sim.Bounce = Math.Max(0, Math.Min(1, dv)); continue; }
                 if (k == "mywave") { WaveFromText(v.Replace("|", "\n")); continue; }
-                if (k == "mindelay") { double dd; if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dd) && Array.IndexOf(Sim.MinDelays, dd) >= 0) sim.MinDelay = dd; continue; }
+                if (k == "mindelay") { double dd; if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dd) && dd >= 0 && dd <= Sim.MinDelayMax) sim.MinDelay = Math.Round(dd, 3); continue; }
                 if (k == "driftdir" && int.TryParse(v, out iv)) { sim.DriftDir = Math.Max(0, Math.Min(2, iv)); continue; }
                 if (k == "driftmode" && int.TryParse(v, out iv)) { sim.DriftMode = Math.Max(0, Math.Min(Sim.DriftModeNames.Length - 1, iv)); continue; }
                 if (k == "dist" && int.TryParse(v, out iv)) { sim.Dist = Math.Max(0, Math.Min(Sim.DistNames.Length - 1, iv)); continue; }
