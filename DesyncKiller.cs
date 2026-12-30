@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("4.1.0.0")]
+[assembly: AssemblyVersion("4.2.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -1021,7 +1021,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "4.1";
+    const string AppVersion = "4.2";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1261,8 +1261,8 @@ class MainForm : Form
             // typing a value: Enter or leaving the box applies it (clamped to the slider's range), Esc puts the old value back
             v.KeyDown += (s, e) =>
             {
-                if (e.KeyCode == Keys.Enter) { CommitBox(idx); e.SuppressKeyPress = true; }
-                else if (e.KeyCode == Keys.Escape) { SyncUI(); e.SuppressKeyPress = true; }
+                if (e.KeyCode == Keys.Enter) { CommitBox(idx); e.SuppressKeyPress = true; DropFocus(); }
+                else if (e.KeyCode == Keys.Escape) { SyncUI(); e.SuppressKeyPress = true; DropFocus(); }
             };
             v.Leave += (s, e) => CommitBox(idx);
             tb.ValueChanged += (s, e) =>
@@ -1334,8 +1334,8 @@ class MainForm : Form
             };
             mdBox.KeyDown += (s2, e2) =>
             {
-                if (e2.KeyCode == Keys.Enter) { mdCommit(); e2.SuppressKeyPress = true; }
-                else if (e2.KeyCode == Keys.Escape) { mdShow(); e2.SuppressKeyPress = true; }
+                if (e2.KeyCode == Keys.Enter) { mdCommit(); e2.SuppressKeyPress = true; DropFocus(); }
+                else if (e2.KeyCode == Keys.Escape) { mdShow(); e2.SuppressKeyPress = true; DropFocus(); }
             };
             mdBox.Leave += (s2, e2) => mdCommit();
             mdShow();
@@ -1588,6 +1588,18 @@ class MainForm : Form
     void SetFix(string k, bool v)
     {
         switch (k) { case "sync": sim.Sync = v; break; case "stale": sim.Stale = v; break; case "pred": sim.Pred = v; break; case "red": sim.Red = v; break; default: sim.Smooth = v; break; }
+    }
+
+    // takes the text cursor out of a value box, so later key presses aren't typed into it
+    Control focusRest; // a 1-pixel control that ignores typing; the keyboard rests here after Enter
+    void DropFocus()
+    {
+        if (focusRest == null)
+        {
+            focusRest = new Control { Size = new Size(1, 1), Location = new Point(0, 0), TabStop = false, BackColor = RedC };
+            Controls.Add(focusRest);
+        }
+        focusRest.Focus();
     }
 
     // apply a typed value from a slider's value box
