@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Desync Killer</title>
+<style>
+:root{color-scheme:dark;--bg:#0e0e0e;--ink:#f2f2f2;--red:#ff2d55;--grey:#9a9a9a;--line:#2a2a2a;--soft:#181818}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;overflow-x:clip}
+h1,h2,.num{font-stretch:112%;font-weight:800;line-height:1.05;margin:0}
+.wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+button,input{font:inherit;color:inherit}
+button{min-height:44px;padding:0 16px;border:2px solid var(--ink);background:var(--bg);font-weight:600;cursor:pointer}
+button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid var(--red);outline-offset:2px}
+pre{overflow-x:auto}code{overflow-wrap:anywhere}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+
+<style>
+header{border-top:4px solid var(--red);padding:12px 0 6px}header h1{font-size:26px}
+body{padding-bottom:76px;-webkit-tap-highlight-color:transparent}
+nav{position:fixed;inset:auto 0 0 0;display:grid;grid-template-columns:repeat(3,1fr);background:#161616;border-top:1px solid var(--line);z-index:5}
+nav button{padding:0;font-size:15px;white-space:nowrap;border:0;background:none;min-height:60px;color:var(--grey);border-top:3px solid transparent}
+nav button[aria-selected=true]{color:var(--ink);border-top-color:var(--red)}
+.view{display:none}.view.on{display:block}
+.pbig{font-size:76px;font-weight:800;line-height:1;margin:14px 0 2px;font-variant-numeric:tabular-nums}.pbig small{font-size:24px;color:var(--grey);font-weight:600}
+#pchart{width:100%;height:170px;display:block;margin:14px 0}
+.live{display:grid;grid-template-columns:1fr 1fr;gap:0 22px;margin:14px 0}
+.live div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:7px 0;font-size:14px;color:var(--grey)}
+.live b{color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}.live .r{color:var(--red)}
+.vb{width:100%;min-height:40px;background:var(--soft);border:1px solid var(--line);text-align:end;padding:0 8px;font-weight:700;font-size:16px;font-variant-numeric:tabular-nums}
+.primary{background:var(--red);border-color:var(--red);color:#fff}
+.hostrow{display:grid;grid-template-columns:1fr auto;gap:8px;margin:8px 0}
+.about p{max-width:60ch}.about a{display:flex;align-items:center;min-height:52px;color:var(--ink);font-weight:700;border-bottom:1px solid var(--line);text-decoration:none}
+</style>
+<header><div class="wrap"><h1>Desync Killer</h1></div></header>
+<section class="view wrap" id="v-ping">
+  <div class="pbig"><span id="p-now">-</span> <small>ms ping</small></div>
+  <div id="p-state" style="color:var(--grey)"></div>
+  <canvas id="pchart" aria-label="Your last 120 pings"></canvas>
+  <div class="live" id="p-live"></div>
+  <p id="p-verdict" role="status" style="margin:12px 0"></p>
+  <div class="acts"><button id="p-toggle" class="primary">Start</button><button id="p-share">Share report</button><button id="p-use">Use in Desync sim</button></div>
+  <div class="fixes">
+    <label class="fix"><input type="checkbox" id="p-auto"><span><b>Start when I open the app</b><small>Keeps measuring in the background while you play. Stop it here or from the notification.</small></span></label>
+    <label class="fix"><input type="checkbox" id="p-alerts"><span><b>Alert me on lag spikes</b><small>A pop-up when ping jumps or a reply is lost, at most every 30 seconds</small></span></label>
+  </div>
+  <h2 style="font-size:18px;margin-top:20px">Server to ping</h2>
+  <div class="hostrow"><input id="p-host" class="vb" style="text-align:start" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Server to ping"><button id="p-hostset">Set</button></div>
+  <p class="pinfo" id="p-hostmsg">This checks your internet, not the game's own server. It must accept connections on port 443, which most websites do.</p>
+</section>
+<section class="view wrap about" id="v-about">
+  <p>See how network desync happens, and check whether your own connection is the cause.</p>
+  <p><b>Not a cheat.</b> Desync Killer never touches your games. It doesn't change game traffic, fake your position or add lag, and the simulator only runs inside this app.</p>
+  <p style="color:var(--grey)">Privacy: no account, ads or tracking. The only thing it sends is the ping itself, to the server you choose.</p>
+  <a href="https://x.com/sokeethh">X @sokeethh</a><a href="https://www.youtube.com/@saatuoi">YouTube @saatuoi</a><a href="https://github.com/saatuoi/desync-killer">Source code on GitHub</a>
+  <h2 style="font-size:22px;margin:26px 0 14px">Five fixes that shrink desync</h2>
+  <div class="grid" id="explain"></div>
+  <p style="color:var(--grey);margin-top:24px">Version 1.0 for Android, made by saatuoi</p>
+</section>
+<nav role="tablist"><button data-v="ping" role="tab">Ping check</button><button data-v="sim" role="tab">Desync sim</button><button data-v="about" role="tab">About</button></nav>
+
+<style>
+.stage{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:28px;padding:10px 0 26px}
+@media(max-width:860px){.stage{grid-template-columns:minmax(0,1fr)}}
+.trackbox{position:relative;aspect-ratio:1/1;max-height:560px;width:100%}
+#track{width:100%;height:100%;display:block}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;margin-top:6px}
+.key i{display:inline-block;width:14px;height:14px;border-radius:50%;vertical-align:-2px;margin-right:6px}
+.panel h2{font-size:22px;margin:0 0 10px}
+.presets{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.presets button{border-width:1px;padding:0 12px}
+.presets button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.sl{display:grid;grid-template-columns:6em minmax(0,1fr) 5.2em 2.4em;align-items:center;gap:10px;min-height:40px}
+.sl span{font-size:14px}.sl output{text-align:end;font-variant-numeric:tabular-nums;font-weight:600}
+input[type=range]{width:100%;accent-color:var(--red);height:32px}
+.fixes{display:grid;gap:6px;margin-top:16px}
+.fix{display:flex;gap:12px;align-items:center;min-height:44px;padding:4px 10px;border:1px solid var(--line);cursor:pointer}
+.fix input{width:20px;height:20px;accent-color:var(--ink);flex:none}
+.fix b{font-weight:700}.fix small{display:block;color:var(--grey);font-size:13px;line-height:1.3}
+.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+</style>
+<main class="wrap view" id="v-sim">
+<section class="stage">
+  <div>
+    <div class="trackbox"><canvas id="track" aria-label="Track showing true, naive and fixed positions"></canvas></div>
+    <div class="key"><span><i style="border:3px solid var(--grey)"></i>True position (host)</span><span><i style="background:var(--red)"></i>Naive client</span><span><i style="background:var(--ink)"></i>Fixed client</span></div>
+    <div class="live" id="live"></div>
+  </div>
+  <div class="panel">
+    <h2>Network</h2>
+    <div class="presets" id="presets"></div>
+    <div id="sliders"></div>
+    <label style="display:flex;gap:10px;align-items:center;min-height:44px;color:var(--red);font-weight:700;font-size:15px"><input type="checkbox" id="oc" style="width:20px;height:20px;accent-color:#ff2d55"> Overclock: send rate up to 32,000 Hz</label>
+    <label class="sl"><span>Drift changes</span><select id="pdrift" style="grid-column:span 3;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Never (use the slider)</option><option value="1">Every 100 ms</option><option value="2">Every 1 s</option><option value="3">Every 5 s</option></select></label>
+    <label class="sl"><span>Direction</span><select id="pdriftdir" style="grid-column:span 3;font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)"><option value="0">Both ways</option><option value="1">Ahead only (clock runs fast)</option><option value="2">Behind only (clock runs slow)</option></select></label>
+    <label class="sl"><span>Min. delay</span><input type="range" id="s-min" min="0" max="1" step="0.05"><input class="vb" id="o-min" inputmode="decimal" enterkeyhint="done"><small class="pinfo" style="margin:0">ms</small></label>
+    <p class="pinfo">The fastest any packet can arrive. If Latency is lower than this, this wins. Below 0.5 ms is test-only.</p>
+    <p class="pinfo" id="driftnow"></p>
+    <p class="pinfo" id="cpunow">Simulation CPU: measuring...</p>
+    <h2 style="margin-top:20px">Fixes on the fixed client</h2>
+    <div class="fixes" id="fixes"></div>
+    <style>
+    .pick{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:10px}
+    .pick label{display:flex;gap:8px;align-items:center;font-size:14px}
+    .pick select{font:inherit;font-size:16px;min-height:44px;padding:0 8px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}
+    .pinfo{font-size:13px;color:var(--grey);margin:6px 0 0;min-height:1.4em}
+    </style>
+    <div class="pick"><label>Prediction method <select id="pmode"></select></label><label>Movement <select id="pmove"></select></label><label>Saatuoi wave changes shape every <select id="pseg"></select></label><label>Flip <select id="pflip"></select></label><label>Distortion <select id="pdist"></select></label></div>
+    <div class="pick"><label>Momentum <input type="range" id="pmom" min="0" max="100" step="1" style="width:150px;accent-color:#ff2d55"> <output id="omom"></output></label><label>Bounce <input type="range" id="pbounce" min="0" max="100" step="1" style="width:150px;accent-color:#ff2d55"> <output id="obounce"></output></label></div>
+    <p class="pinfo">Momentum: how heavy the player is (100% = about 0.4 s to reach a new speed). Bounce: how much they overshoot and wobble.</p>
+    <p class="pinfo" id="pinfo"></p>
+    <div class="acts">
+      <button id="all">All fixes on</button>
+      <button id="pause">Pause</button>
+      <button id="reset">Reset</button>
+    </div>
+  </div>
+</section>
+
+<style>
+.res{border-top:4px solid var(--ink);padding:18px 0 8px}
+.res h2{font-size:clamp(24px,3.4vw,36px)}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin:18px 0}
+@media(max-width:600px){.figs{grid-template-columns:minmax(0,1fr)}}
+.fig{border-top:1px solid var(--line);padding-top:8px}
+.fig .num{font-size:clamp(36px,6vw,64px);font-variant-numeric:tabular-nums}
+.fig .lab{font-size:14px;color:var(--grey)}
+#chart{width:100%;height:220px;display:block}
+.note{font-size:13px;color:var(--grey)}
+</style>
+<section class="res">
+  <h2 id="headline">Measuring desync…</h2>
+  <div class="figs">
+    <div class="fig"><div class="lab">Naive client, avg desync</div><div class="num" id="nAvg" style="color:var(--red)"></div><div class="lab" id="nP95"></div></div>
+    <div class="fig"><div class="lab">Fixed client, avg desync</div><div class="num" id="fAvg"></div><div class="lab" id="fP95"></div></div>
+    <div class="fig"><div class="lab">Desync removed</div><div class="num" id="gain"></div><div class="lab" id="jumps"></div></div>
+  </div>
+  <canvas id="chart" aria-label="Desync over the last 15 seconds"></canvas>
+  <p class="note">Desync is the gap between what a client shows and where the marker really is, given as milliseconds of motion. The chart covers the last 15 seconds: red is naive, black is fixed. All traffic here is simulated.</p>
+</section>
+
+<style>
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:22px}.grid h3{margin:0 0 4px;font-size:18px;border-top:2px solid var(--red);padding-top:8px}.grid p{margin:0;font-size:15px}
+</style>
+</main>
+<style>
+#cpuwarn{position:fixed;inset:0;display:none;place-items:center;background:rgba(0,0,0,.45);z-index:10;padding:16px}
+#cpuwarn>div{background:#78001a;color:#fff;max-width:560px;padding:20px 22px}
+#cpuwarn h2{font-size:26px;margin:0 0 8px}#cpuwarn p{margin:0 0 14px}
+#cpuwarn button{border-color:#fff;margin:0 8px 0 0}#cpuwarn .lo{background:#fff;color:#78001a}#cpuwarn .keep{background:#78001a;color:#fff}
+</style>
+<div id="cpuwarn" role="alertdialog" aria-labelledby="cwt"><div><h2 id="cwt">High CPU usage</h2><p id="cwtext"></p><button class="lo" id="cwlower">Lower to 1600 Hz</button><button class="keep" id="cwkeep">Keep going</button></div></div>
+
+<script>
+{
+const $=id=>document.getElementById(id);let view='';
+const SL=[
+ {k:'lat',n:'Latency',u:'ms',min:0,max:250,st:1},
+ {k:'jit',n:'Jitter',u:'ms',min:0,max:500,st:1},
+ {k:'loss',n:'Packet loss',u:'%',min:0,max:30,st:0.5},
+ {k:'rate',n:'Send rate',u:'Hz',min:5,max:8000,st:1},
+ {k:'off',n:'Clock offset',u:'ms',min:-2000,max:2000,st:5},
+ {k:'drift',n:'Clock drift',u:'ms/s',min:0,max:50,st:0.5}];
+const FX=[
+ {k:'sync',n:'Clock sync',d:'NTP-style pings estimate the host clock, so the age of each update is known'},
+ {k:'stale',n:'Drop stale packets',d:'Sequence numbers ignore late, out-of-order updates'},
+ {k:'pred',n:'Prediction',d:'Projects the last update forward to now. Pick the method below'},
+ {k:'red',n:'Redundancy',d:'Each packet repeats the last 2 snapshots, so one loss costs nothing'},
+ {k:'smooth',n:'Smooth corrections',d:'Blends corrections over ~100 ms so the marker never jumps'}];
+const EX=[
+ ['Clock sync','Timestamps are useless if the clocks disagree. Ping the host a few times, keep the sample with the lowest round trip, and take its offset. Re-run it often so drift never piles up. Cost: a tiny ping every half second.'],
+ ['Drop stale packets','Jitter delivers packets out of order. Without sequence numbers the client jumps backwards whenever an old packet arrives late. Cost: one integer per packet.'],
+ ['Prediction','Every update is already stale by one network trip. Push it forward by its real age using velocity and acceleration, and most of the latency disappears. Cost: small overshoots when motion changes suddenly.'],
+ ['Redundancy','Repeat the last two snapshots in every packet. A single lost packet then changes nothing, so you never need to wait for a resend. Cost: slightly bigger packets.'],
+ ['Smooth corrections','When a fresh update disagrees with the prediction, do not snap. Hide the jump and blend it away over about 100 ms. Cost: a few ms of extra error while the blend runs.']];
+const PR={'LAN':{lat:2,jit:1,loss:0},'Home Wi-Fi':{lat:25,jit:10,loss:1},'4G mobile':{lat:70,jit:30,loss:2},'Bad Wi-Fi':{lat:120,jit:70,loss:8},'Satellite':{lat:250,jit:40,loss:3}};
+const PNAMES=['Sine wave','Velocity + acceleration','Damped','Jerk-aware','Shape match (any wave)','Average speed (last 100 ms)','Velocity + deceleration','Velocity + deceleration V2 (steady)','Velocity + deceleration V3 (steady + turns)','Adaptive (best of all)'],TAU=150;
+const MOVES=['Smooth (driving)','Dodging (random chase)','Sine wave','Damped sine wave','Triangle wave','Square wave','Rectangular wave','Sawtooth wave','Pulse (dash bursts)','Step (holds a speed)','Complex wave','Arbitrary (staircase)','Saatuoi wave','All waves mixed','Complex 2','Chainsaw'];
+const DISTS=['None','Light (soft overdrive)','Heavy (overdrive + bitcrush)','Extreme (+ glitches)'];
+const FLIPS=[['Normal',0],['Upside down',0],['Flip every 10 ms',10],['Flip every 50 ms',50],['Flip every 250 ms',250],['Flip every 1 s',1000],['Flip every 3 s',3000]];
+const flipped=x=>PM.flip===1||(PM.flip>=2&&Math.floor(x/FLIPS[PM.flip][1])%2===1);
+const SEGSPEEDS=[['1-10 ms (random)',1,10],['10-50 ms (random)',10,50],['50-200 ms (random)',50,200],['200-1000 ms (random)',200,1000],['0.1-0.5 ms (random)',0.1,0.5]];
+let P={lat:70,jit:30,loss:2,rate:60,off:150,drift:4,min:0.5}, M={sync:true,stale:true,pred:true,red:true,smooth:true}, PM={mode:9,move:0,seg:0,dist:1,v:4};
+try{const s=JSON.parse(localStorage.getItem('dk-android')||'null');if(s){Object.assign(P,s.P);Object.assign(M,s.M);Object.assign(PM,s.PM)}}catch(e){}
+const save=()=>{try{localStorage.setItem('dk-android',JSON.stringify({P,M,PM}))}catch(e){}};
+
+$('presets').innerHTML=Object.keys(PR).map(n=>`<button data-p="${n}" aria-pressed="false">${n}</button>`).join('');
+$('sliders').innerHTML=SL.map(s=>`<label class="sl"><span>${s.n}</span><input type="range" id="s-${s.k}" min="${s.min}" max="${s.max}" step="${s.st}"><input class="vb" id="o-${s.k}" inputmode="${s.k==='off'?'text':'decimal'}" enterkeyhint="done" aria-label="${s.n} value"><small class="pinfo" style="margin:0">${s.u}</small></label>`).join('');
+$('fixes').innerHTML=FX.map(f=>`<label class="fix"><input type="checkbox" id="f-${f.k}"><span><b>${f.n}</b><small>${f.d}</small></span></label>`).join('');
+$('explain').innerHTML=EX.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
+
+const show=k=>k==='lat'?P.lat.toFixed(3):String(P[k]);
+function syncUI(){
+ $('s-rate').max=PM.oc?32000:8000;if(!PM.oc&&P.rate>8000)P.rate=8000; // overclock unlocks up to 32,000 Hz
+ for(const s of SL){$('s-'+s.k).value=P[s.k];if(document.activeElement!==$('o-'+s.k))$('o-'+s.k).value=show(s.k)}
+ $('s-min').value=P.min;if(document.activeElement!==$('o-min'))$('o-min').value=P.min.toFixed(3);$('o-min').style.color=P.min<0.5?'var(--red)':'';
+ $('o-rate').style.color=P.rate>8000?'var(--red)':''; $('oc').checked=!!PM.oc;
+ for(const f of FX)$('f-'+f.k).checked=M[f.k];
+ for(const b of $('presets').children){const p=PR[b.dataset.p];b.setAttribute('aria-pressed',String(p.lat==P.lat&&p.jit==P.jit&&p.loss==P.loss))}
+}
+for(const s of SL)$('s-'+s.k).addEventListener('input',e=>{P[s.k]=+e.target.value;syncUI();save()});
+$('s-min').addEventListener('input',e=>{P.min=+e.target.value;syncUI();save()});
+for(const s of [...SL,{k:'min',min:0,max:10}]){ // typed values: Done or leaving the box applies them, kept inside the slider's range
+ const o=$('o-'+s.k);
+ o.addEventListener('focus',()=>o.select());
+ o.addEventListener('keydown',e=>{if(e.key==='Enter')o.blur()});
+ o.addEventListener('blur',()=>{const m=o.value.trim().replace(',','.').match(/^([+-]?(?:\d+\.?\d*|\.\d+))(k?)/i);
+  if(m){const mx=s.k==='rate'?(PM.oc?32000:8000):s.max;P[s.k]=Math.round(Math.max(s.min,Math.min(mx,+m[1]*(m[2]?1000:1)))*1000)/1000;save()}
+  syncUI();o.value=s.k==='min'?P.min.toFixed(3):show(s.k)});
+}
+for(const f of FX)$('f-'+f.k).addEventListener('change',e=>{M[f.k]=e.target.checked;save()});
+$('presets').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;Object.assign(P,PR[b.dataset.p]);syncUI();save()});
+$('pmode').innerHTML=PNAMES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
+$('pmove').innerHTML=MOVES.map((n,i)=>`<option value="${i}">${n}</option>`).join('');
+$('pseg').innerHTML=SEGSPEEDS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pseg').value=String(PM.seg||0);
+$('pflip').innerHTML=FLIPS.map((x,i)=>`<option value="${i}">${x[0]}</option>`).join('');$('pflip').value=String(PM.flip||0);
+$('oc').addEventListener('change',e=>{PM.oc=e.target.checked;syncUI();save()});
+$('pdrift').value=String(PM.driftMode||0);$('pdriftdir').value=String(PM.driftDir||0);
+$('pdriftdir').addEventListener('change',e=>{PM.driftDir=+e.target.value;save()});
+$('pdrift').addEventListener('change',e=>{PM.driftMode=+e.target.value;save()});
+$('pdist').innerHTML=DISTS.map((x,i)=>`<option value="${i}">${x}</option>`).join('');$('pdist').value=String(PM.dist??1);
+$('pdist').addEventListener('change',e=>{PM.dist=+e.target.value;save()});
+for(const [id,key] of [['pmom','mom'],['pbounce','bounce']]){
+ const el=$(id),out=$('o'+id.slice(1));el.value=String(Math.round((PM[key]||0)*100));out.textContent=el.value+'%';
+ el.addEventListener('input',e=>{PM[key]=+e.target.value/100;out.textContent=e.target.value+'%';save()});
+}
+$('pflip').addEventListener('change',e=>{PM.flip=+e.target.value;save()});
+$('pseg').addEventListener('change',e=>{PM.seg=+e.target.value;save();reset()});
+$('pmode').value=String(PM.mode);$('pmove').value=String(PM.move);
+$('pmode').addEventListener('change',e=>{PM.mode=+e.target.value;save()});
+$('pmove').addEventListener('change',e=>{PM.move=+e.target.value;save();reset()});
+$('all').addEventListener('click',()=>{for(const f of FX)M[f.k]=true;syncUI();save()});
+
+/* ---------- simulation ---------- */
+const W=2*Math.PI/6000; // mean angular speed, rad per ms
+const omega=t=>W*(1+0.6*Math.sin(t*0.0013)+0.35*Math.sin(t*0.0037+1));
+let t,th,ev,seq,hist,nextSend,nextPing,nv,fx,samples,hist2,paused=false;
+// prediction: 0 sine, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 adaptive blend of 0-4
+const NM=9,ADAPT=9,GD=10;
+const CUSTOM=12,MIX=13;
+let driftAcc=0,curDrift=0,driftUntil=0; // clock drift state
+let momW=0,momA=0; // momentum state
+let recv,ageEst,err,chosen,curW,curA,dTarget,dUntil,stepLv,stepUntil,shape,lastFit,segIdx,segStart,segLen,mixStep=0,mixStepUntil=0,glitchVal=0,glitchUntil=0,dec2Inv=-1;
+function reset(){
+ t=0;th=0;ev=[];seq=0;hist=[];nextSend=0;nextPing=0;
+ nv={th:0,ok:false};
+ fx={latest:null,prev:null,off:0,pings:[],corr:0,lastTarget:null,disp:0,jumps:[]};
+ samples=[];
+ driftAcc=0;driftUntil=0;curDrift=P.drift;
+ recv=[];ageEst=100;err=[0,0,0,0,0,0,0,0,0];segIdx=0;segStart=0;segLen=0;chosen=1;curW=W;curA=0;dTarget=W;dUntil=0;stepLv=W;stepUntil=0;momW=W;momA=0;shape={ok:false};lastFit=-1e9;dec2Inv=-1;
+}
+reset();
+// momentum: the player is pulled toward the wave's speed like a weight on a spring
+const hostW=()=>PM.mom>0?momW:PM.move===0?omega(t):curW;
+const hostA=()=>PM.mom>0?momA:PM.move===0?(omega(t+1)-omega(t-1))/2:curA;
+function shapeTarget(x){ // the speed each wave shape asks for (one cycle per second unless noted)
+ const ph=(x/1000)%1,S=v=>W*(0.4+1.5*v);
+ switch(PM.move){
+  case 2:return S(Math.sin(2*Math.PI*ph));
+  case 3:{const c=x%3000;return W*(0.4+1.8*Math.sin(2*Math.PI*c/600)*Math.exp(-c/900))} // fades, restarts every 3 s
+  case 4:return S(1-4*Math.abs(ph-0.5));
+  case 5:return S(ph<0.5?1:-1);
+  case 6:return S(ph<0.3?1:-0.6);
+  case 7:return S(2*ph-1);
+  case 8:return W*(ph<0.12?3.2:0.3);
+  case 9:return stepLv;
+  case 10:return W*(0.5+0.9*Math.sin(2*Math.PI*x/1000)+0.5*Math.sin(2*Math.PI*x/370+1)+0.35*Math.sin(2*Math.PI*x/230+2));
+  case 11:return W*(-0.6+0.6*Math.floor(((x/1500)%1)*5)); // 5-step staircase every 1.5 s
+  case 14:return S(2*segShape(4,ph)-1); // Complex 2: your three sharp spikes, once per second
+  case 15:return S(2*Math.min(1,(segShape(5,ph)-0.075)/0.585)-1); // Chainsaw: your jagged teeth on a hump, stretched to full height
+ }
+ return omega(x);
+}
+// Saatuoi wave: triangle, square, sawtooth, synth, complex, chainsaw in a loop, each lasting a random length
+function segShape(k,x){ // height 0..1 of each shape across its own length x = 0..1, as drawn
+ switch(k){
+  case 0:return 1-Math.abs(2*x-1);                                  // triangle
+  case 1:return 1;                                                  // square
+  case 2:return 0.1+0.5*(x<0.45?x/0.45:(1-x)/0.55);                 // sawtooth: slow rise, slow fall
+  case 3:return 0.85*Math.sqrt(Math.max(0,1-(2*x-1)**2));           // synth: round arch
+  case 4:{const u=(x*3)%1,h=[0.75,1,0.9][Math.min(2,Math.floor(x*3))];return 0.05+h*(1-Math.abs(2*u-1))**4} // complex: 3 spikes
+ }
+ const env=0.1+0.45*Math.max(0,1-Math.abs(2*x-1.1));return env*(0.75+0.45*((x*7)%1)); // chainsaw: jagged teeth on a hump
+}
+const newSegLen=()=>{const r=SEGSPEEDS[PM.seg||0];return r[1]+Math.random()*(r[2]-r[1])};
+// All waves mixed: every shape at once, each on its own rhythm, then distorted like an overdriven guitar
+const fr=(x,p)=>((x/p)%1+1)%1;
+function mixValue(x,sa){ // roughly -1..1
+ const sum=Math.sin(2*Math.PI*fr(x,1000))                                   // sine
+  +Math.sin(2*Math.PI*(x%3000)/600)*Math.exp(-(x%3000)/900)                  // damped sine
+  +(1-4*Math.abs(fr(x,770)-0.5))                                             // triangle
+  +(fr(x,1300)<0.5?1:-1)                                                     // square
+  +(fr(x+200,900)<0.3?1:-0.6)                                                // rectangular
+  +(2*fr(x,610)-1)                                                           // sawtooth
+  +(fr(x,1700)<0.12?2.5:-0.3)                                                // pulse
+  +mixStep                                                                   // step
+  +0.6*(Math.sin(2*Math.PI*x/370+1)+Math.sin(2*Math.PI*x/230+2))             // complex
+  +(-1+0.5*Math.floor(fr(x,1500)*5))                                         // staircase
+  +(2*sa-1);                                                                 // Saatuoi wave
+ const m=sum/4,d=PM.dist??1;
+ if(d===0)return Math.max(-1.3,Math.min(1.3,m));
+ if(d===1)return Math.tanh(2*m)/Math.tanh(2);
+ if(d===2)return Math.round(Math.tanh(5*m)*3.5)/3.5;                         // 8 levels
+ if(x<glitchUntil)return glitchVal;                                          // frozen glitch
+ if(Math.random()<0.002){glitchVal=Math.random()*2-1;glitchUntil=x+5+Math.random()*40;return glitchVal}
+ return Math.round(Math.tanh(10*m)*1.5)/1.5;                                 // 4 levels
+}
+function stepCustom(h){ // shapes can last just 0.1 ms, so move in steps much shorter than that
+ const r=SEGSPEEDS[PM.seg||0],tau=Math.min(0.3,r[1]/5),w0=curW; // steps much shorter than the shortest shape
+ let sub=Math.min(0.25,r[1]/4);sub=h/Math.max(1,Math.round(h/sub));
+ for(let done=0;done<h-1e-9;done+=sub){
+  const tt=t-h+done+sub;
+  if(segLen<=0){segStart=tt-sub;segLen=newSegLen()}
+  while(tt>=segStart+segLen){segStart+=segLen;segIdx=(segIdx+1)%6;segLen=newSegLen()}
+  let v=segShape(segIdx,(tt-segStart)/segLen);if(flipped(tt))v=1-v; // upside down: peaks become dips
+  let target=W*(0.4+1.5*(2*v-1));
+  if(PM.move===MIX){
+   if(tt>=mixStepUntil){mixStep=[-1,-0.2,0.6,1][Math.floor(Math.random()*4)];mixStepUntil=tt+500+Math.random()*1000}
+   target=W*(0.4+1.5*mixValue(tt,v));
+  }
+  curW+=(target-curW)*(1-Math.exp(-sub/tau));th+=curW*sub;
+ }
+ curA=(curW-w0)/h;
+}
+function fitDec2(s){ // V2 and V3: normal speed over 4 s, and a settle time that only changes a little per update
+ s.dec2=false;let vm=0,n=0,i0=recv.length;
+ while(i0>0&&recv[i0-1].t>s.t-4000){i0--;if(recv[i0].t<=s.t){vm+=recv[i0].w;n++}}
+ if(n<10)return;vm/=n;let sad=0,sdd=0;
+ for(let i=i0;i<recv.length;i++){const r=recv[i];if(r.t>s.t)continue;const d=r.w-vm;sad+=r.a*d;sdd+=d*d}
+ const inv=Math.max(1/3000,Math.min(1/60,sdd>1e-12?-sad/sdd:1/300));
+ dec2Inv=dec2Inv<0?inv:dec2Inv*0.92+inv*0.08;
+ s.sv2=Math.sqrt(sdd/n);s.vbar2=vm;s.taud2=1/dec2Inv;s.dec2=true;
+}
+function fitWave(s){ fitDec2(s); // sine: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
+ let i0=recv.length;while(i0>0&&recv[i0-1].t>s.t-2000)i0--; // only look back 2 s
+ const win=recv.slice(i0).filter(r=>r.t<=s.t);s.wave=false;s.dec=false;
+ if(win.length<6)return;
+ const vm=win.reduce((a,r)=>a+r.w,0)/win.length;let num=0,den=0;
+ { // deceleration fit: how fast does speed fall back to normal? (acceleration = -(speed - normal) / settle time)
+  let sad=0,sdd=0;for(const r of win){const dd=r.w-vm;sad+=r.a*dd;sdd+=dd*dd}
+  const inv=sdd>1e-12?-sad/sdd:0;s.vbar=vm;s.taud=inv>1e-9?Math.max(30,Math.min(2000,1/inv)):300;s.dec=true;
+ }
+ for(let i=1;i<win.length;i++){const p=win[i-1],r=win[i];if(r.t-p.t>0.5){const j=(r.a-p.a)/(r.t-p.t),d=(r.w+p.w)/2-vm;num+=j*d;den+=d*d}}
+ if(den<=1e-12)return;
+ const k2=-num/den,kMin=2*Math.PI/20000,kMax=2*Math.PI/400;
+ if(k2<kMin*kMin)return;
+ s.vm=vm;s.k2=Math.min(k2,kMax*kMax);s.wave=true;
+}
+const TPL=[['Sine wave',x=>Math.sin(2*Math.PI*x)],['Triangle wave',x=>1-4*Math.abs(x-0.5)],['Square wave',x=>x<0.5?1:-1],['Sawtooth wave',x=>2*x-1],
+ ['Pulse wave',x=>x<0.12?1:0],['Rectangular wave',x=>x<0.3?1:0],['Damped sine wave',x=>Math.sin(2*Math.PI*5*x)*Math.exp(-x*3.3)]];
+const norm=v=>{const m=v.reduce((a,b)=>a+b,0)/v.length,o=v.map(x=>x-m),e=Math.sqrt(o.reduce((a,b)=>a+b*b,0))||1;return o.map(x=>x/e)};
+function classify(d,L){ // compare one cycle with each wave shape, at every shift
+ const N=48,c=norm(Array.from({length:N},(_,i)=>d[d.length-L+Math.floor(i*L/N)]));
+ let best=-1,name='';
+ for(const [nm,f] of TPL){const tp=norm(Array.from({length:N},(_,i)=>f(i/N)));
+  for(let sh=0;sh<N;sh++){let dot=0;for(let i=0;i<N;i++)dot+=c[i]*tp[(i+sh)%N];if(dot>best){best=dot;name=nm}}}
+ return best>=0.85?name:'Complex wave';
+}
+function fitShape(s){ // find the repeating cycle in the last 6 s of speeds, then name its shape
+ shape.ok=false;
+ if(recv.length<8)return;
+ const t1=s.t,t0=Math.max(recv[0].t,t1-6000);if(t1-t0<2000)return;
+ const n=Math.floor((t1-t0)/GD)+1,g=new Float64Array(n);let j=0;
+ for(let i=0;i<n;i++){const x=t0+i*GD;while(j<recv.length-2&&recv[j+1].t<x)j++;
+  const a=recv[j],b=recv[Math.min(j+1,recv.length-1)],f=b.t>a.t?Math.max(0,Math.min(1,(x-a.t)/(b.t-a.t))):0;g[i]=a.w+(b.w-a.w)*f}
+ let mean=0;for(const v of g)mean+=v;mean/=n;
+ const d=g.map(v=>v-mean);let tot=0;for(const v of d)tot+=v*v;
+ if(tot/n<0.0025*W*W)return; // speed barely changes: nothing to match
+ const minL=30,maxL=Math.min(330,n>>1);if(maxL<=minL)return;
+ const r=new Float64Array(maxL+2);
+ for(let L=minL;L<=maxL;L++){let num=0,e1=0,e2=0;for(let i=L;i<n;i++){num+=d[i]*d[i-L];e1+=d[i]*d[i];e2+=d[i-L]*d[i-L]}r[L]=num/Math.sqrt(e1*e2+1e-300)}
+ let dip=0;for(let L=minL;L<=maxL;L++)if(r[L]<0.2){dip=L;break} // a real cycle drops out of step before lining up again
+ if(!dip)return;
+ let best=0;for(let L=dip;L<=maxL;L++)best=Math.max(best,r[L]);
+ if(best<0.7)return;
+ let bl=0;for(let L=dip;L<=maxL;L++)if(r[L]>=best*0.92&&(L===minL||r[L]>=r[L-1])&&(L===maxL||r[L]>=r[L+1])){bl=L;break}
+ if(!bl)return;
+ shape={ok:true,grid:g,t0,P:bl*GD,name:classify(d,bl)};
+}
+function gridV(x){const g=shape.grid,u=(x-shape.t0)/GD,i=Math.floor(u);if(i<0)return g[0];if(i>=g.length-1)return g[g.length-1];return g[i]+(g[i+1]-g[i])*(u-i)}
+function predictShape(s,age){ // replay the speeds from exactly one cycle ago, whatever the wave's shape
+ if(!shape.ok||age<=0)return predict(1,s,null,age);
+ const P=shape.P,start=s.t-P,v0=gridV(start),steps=Math.max(1,Math.ceil(age/5)),h=age/steps;let sum=0;
+ for(let i=0;i<steps;i++)sum+=gridV(start+((i+0.5)*h)%P)*h;
+ return s.th+sum+(s.w-v0)*80*(1-Math.exp(-age/80)); // ease in any difference between now and one cycle ago
+}
+function predict(m,s,p,age){
+ if(m===0&&s.wave){ // sine: speed swings around its average like a spring, so predict the next swing
+  const k=Math.sqrt(s.k2);
+  return s.th+s.vm*age+(s.w-s.vm)*Math.sin(k*age)/k+s.a*(1-Math.cos(k*age))/s.k2;
+ }
+ if(m===4)return predictShape(s,age);
+ if(m===7||m===8){
+  if(!s.dec2)m=6;
+  else{const T=s.taud2,d0=s.w-s.vbar2,e=Math.exp(-age/T);
+   if(m===7)return s.th+s.vbar2*age+d0*T*(1-e);
+   const cap=s.sv2/Math.min(T,200),c=Math.max(-cap,Math.min(cap,s.a))+d0/T; // V3 adds the current acceleration, capped, fading out
+   return s.th+s.vbar2*age+d0*T*(1-e)+c*T*T*(1-e*(1+age/T));}
+ }
+ if(m===6&&s.dec)return s.th+s.vbar*age+(s.w-s.vbar)*s.taud*(1-Math.exp(-age/s.taud)); // velocity + deceleration: speed eases back to normal, like friction
+ if(m===6)m=1;
+ if(m===5){ // average speed over the last ~100 ms: fast wiggles cancel out
+  let o=null;for(let i=recv.length-1;i>=0;i--)if(recv[i].t<=s.t-100){o=recv[i];break}
+  if(!o&&recv.length&&s.t-recv[0].t>=30)o=recv[0]; // early on: use the oldest update we have
+  if(!o)o=p;
+  if(!o||s.t-o.t<0.5)return s.th+s.w*age;
+  return s.th+(s.th-o.th)/(s.t-o.t)*age;
+ }
+ if(m===0)m=1;
+ if(m===2)return s.th+s.w*age+s.a*TAU*(age-TAU*(1-Math.exp(-age/TAU)));
+ let j=0;if(m===3&&p&&s.t-p.t>0.5)j=(s.a-p.a)/(s.t-p.t);
+ return s.th+s.w*age+0.5*s.a*age*age+j*age**3/6;
+}
+const before=s=>{for(let i=recv.length-1;i>=0&&i>=recv.length-8;i--){if(recv[i]===s)return i>0?recv[i-1]:null;if(recv[i].seq<s.seq)return recv[i]}const k=recv.indexOf(s);return k>0?recv[k-1]:null};
+function score(s){ // predict from an older update to this one, about as far ahead as we really predict
+ let q=null,gap=1e9;
+ for(let i=recv.length-1;i>=0;i--){const r=recv[i];if(r.t>=s.t)continue;const g=Math.abs(s.t-ageEst-r.t);if(g<gap){gap=g;q=r}if(r.t<s.t-ageEst-200)break}
+ if(!q)return;
+ const qp=before(q),h=s.t-q.t;
+ for(let m=0;m<NM;m++){const e=Math.abs(predict(m,q,qp,h)-s.th)/W;err[m]=err[m]===0?e:err[m]*0.95+e*0.05}
+}
+// clock drift: fixed (the slider), or a new random drift of -60..+60 ms/s on a timer
+const DRIFT_EVERY=[0,100,1000,5000];
+const clientClock=x=>x+P.off+driftAcc; // the client's clock, read now (x is always the current time)
+const delay=()=>{let g=Math.random()+Math.random()+Math.random();g=(g-1.5)/0.5;return Math.max(P.min,P.lat+Math.abs(g)*P.jit)};
+const lost=()=>Math.random()*100<P.loss;
+// packets in flight, soonest first: a binary heap, so adding one stays fast even with thousands in flight
+let evN=0;
+const evLess=(a,b)=>a.when<b.when||(a.when===b.when&&a.n<b.n);
+const at=(when,fn)=>{const e={when,fn,n:evN++};ev.push(e);let i=ev.length-1;while(i>0){const p=(i-1)>>1;if(!evLess(ev[i],ev[p]))break;[ev[i],ev[p]]=[ev[p],ev[i]];i=p}};
+function popEv(){const top=ev[0],last=ev.pop();if(ev.length){ev[0]=last;let i=0;for(;;){const l=2*i+1,r=l+1;let m=i;if(l<ev.length&&evLess(ev[l],ev[m]))m=l;if(r<ev.length&&evLess(ev[r],ev[m]))m=r;if(m===i)break;[ev[i],ev[m]]=[ev[m],ev[i]];i=m}}return top}
+
+function onFixed(snaps){
+ for(const s of (M.red?snaps:snaps.slice(0,1)).slice().reverse()){
+  if(M.stale&&fx.latest&&s.seq<=fx.latest.seq)continue;
+  fx.prev=fx.latest;fx.latest=s;
+  const lr=recv[recv.length-1]; // at very high send rates keep at most one update per 2 ms in the history
+  if(lr&&s.seq>lr.seq&&s.t-lr.t<2){s.wave=lr.wave;s.vm=lr.vm;s.k2=lr.k2;s.dec=lr.dec;s.vbar=lr.vbar;s.taud=lr.taud;s.dec2=lr.dec2;s.vbar2=lr.vbar2;s.taud2=lr.taud2;s.sv2=lr.sv2;continue}
+  if(!recv.some(x=>x.seq===s.seq)){
+   let k=recv.length;while(k>0&&recv[k-1].seq>s.seq)k--;
+   recv.splice(k,0,s);
+   while(recv.length>4000||(recv.length&&recv[0].t<recv[recv.length-1].t-6500))recv.shift();
+   fitWave(s);
+   if(recv[recv.length-1]===s){if(t-lastFit>=100){lastFit=t;fitShape(s)}score(s)}
+  }
+ }
+}
+function hostSend(sentAt){ // stamped with its exact send time: at high rates several go out within one 2 ms step
+ const s={seq:++seq,t:sentAt,th:th-hostW()*(t-sentAt),w:hostW(),a:hostA()};
+ hist.unshift(s);hist.length=Math.min(hist.length,3);
+ const snaps=hist.slice();
+ if(lost())return;
+ at(sentAt+delay(),()=>{nv.th=snaps[0].th;nv.ok=true;onFixed(snaps)});
+}
+function ping(){
+ const c1=clientClock(t);
+ if(lost())return;
+ at(t+delay(),()=>{const hostT=t;if(lost())return;
+  at(t+delay(),()=>{const c2=clientClock(t);
+   fx.pings.push({rtt:c2-c1,off:hostT-(c1+c2)/2,c:(c1+c2)/2});if(fx.pings.length>8)fx.pings.shift();
+   const best=fx.pings.reduce((a,b)=>b.rtt<a.rtt?b:a);fx.off=best.off;fx.c=best.c;
+   // also measure how fast the clocks drift apart (weighted line through recent pings; quick pings count most)
+   let w0=0,sx=0,sy=0,sxx=0,sxy=0;
+   for(const p of fx.pings){const w=1/(p.rtt-best.rtt+5)**2;w0+=w;sx+=w*p.c;sy+=w*p.off;sxx+=w*p.c*p.c;sxy+=w*p.c*p.off}
+   const den=w0*sxx-sx*sx;fx.slope=0;
+   if(fx.pings.length>=3&&den>1e-9){
+    const b=(w0*sxy-sx*sy)/den,a=(sy-b*sx)/w0,mx=sx/w0;let res=0,sxc=0;
+    for(const p of fx.pings){const w=1/(p.rtt-best.rtt+5)**2,r=p.off-(a+b*p.c);res+=w*r*r;sxc+=w*(p.c-mx)**2}
+    const varB=(res/w0)/Math.max(1e-9,sxc/w0)/Math.max(1,fx.pings.length-2);
+    const trust=b*b+varB>1e-18?b*b/(b*b+varB):0; // identical pings (no jitter) would give 0/0
+    fx.slope=Math.max(-0.1,Math.min(0.1,trust*b))||0; // trust the drift only as much as the pings support it
+   }});});
+}
+function step(h){
+ t+=h;
+ if(!PM.driftMode)curDrift=P.drift;
+ else if(t>=driftUntil){const r=Math.random();curDrift=PM.driftDir===1?r*60:PM.driftDir===2?-r*60:(2*r-1)*60;driftUntil=t+DRIFT_EVERY[PM.driftMode]}
+ driftAcc+=curDrift*h/1000;
+ const th0=th;
+ if(PM.move===0)th+=omega(t)*h;
+ else if(PM.move===CUSTOM||PM.move===MIX)stepCustom(h);
+ else{
+  let target,tau=PM.move===14||PM.move===15?5:25; // speeds can't change instantly, so sharp corners get slightly rounded
+  if(PM.move===1){ // sprint, slow down, or cut back the other way
+   if(t>=dUntil){const r=Math.random();dTarget=r<0.3?-W*(0.6+Math.random()*0.8):W*(0.3+Math.random()*1.9);dUntil=t+250+Math.random()*550}
+   target=dTarget;tau=60;
+  }else{
+   if(PM.move===9&&t>=stepUntil){stepLv=W*[-1,0.2,1,2][Math.floor(Math.random()*4)];stepUntil=t+500+Math.random()*1000}
+   target=shapeTarget(t);
+  }
+  const nw=curW+(target-curW)*(1-Math.exp(-h/tau));curA=(nw-curW)/h;curW=nw;th+=curW*h;
+ }
+ if(PM.mom>0){
+  const waveW=(th-th0)/h;th=th0;                         // the speed the wave asks for this step
+  const tauM=10+PM.mom*390,zeta=1-0.7*(PM.bounce||0),wn=2.15/tauM,hs=h/4; // 100% = ~0.4 s to reach a new speed
+  for(let i=0;i<4;i++){momA+=(wn*wn*(waveW-momW)-2*zeta*wn*momA)*hs;momW+=momA*hs;th+=momW*hs}
+ }else{momW=hostW();momA=0}
+ while(t>=nextSend){hostSend(nextSend);nextSend+=1000/P.rate}
+ while(t>=nextPing){ping();nextPing+=500}
+ while(ev.length&&ev[0].when<=t)popEv().fn();
+}
+function fixedTarget(){
+ const s=fx.latest;if(!s)return null;
+ if(!M.pred)return s.th;
+ if(M.sync&&!fx.pings.length)return s.th; // clocks not synced yet: we don't know how old updates are, so don't guess
+ const cNow=clientClock(t),hostNow=cNow+(M.sync?fx.off+(fx.slope||0)*(cNow-(fx.c||0)):0);
+ const age=Math.max(-200,Math.min(hostNow-s.t,3000));
+ if(age>0)ageEst=ageEst*0.995+age*0.005;
+ const b=before(s);
+ if(PM.mode!==ADAPT||err[0]===0){chosen=PM.mode===ADAPT?5:PM.mode;return predict(chosen,s,b,age)} // until scored, start with the safest method
+ let sum=0,ws=0,best=0; // adaptive: blend every method, weighted by how accurate it has been lately
+ for(let i=0;i<NM;i++){const w=1/(err[i]*err[i]+0.01);sum+=w*predict(i,s,b,age);ws+=w;if(w>best){best=w;chosen=i}}
+ return sum/ws;
+}
+function frame(dt){
+ let target=fixedTarget();
+ if(target!==null&&!Number.isFinite(target))target=fx.lastTarget; // safety: skip an invalid prediction
+ if(target!==null){
+  if(fx.lastTarget!==null){
+   const expected=fx.lastTarget, jump=target-expected;
+   // a jump is the part of the change not explained by normal motion
+   const normal=hostW()*dt, extra=jump-normal;
+   if(Math.abs(extra)>W*15){fx.jumps.push(t);if(M.smooth)fx.corr-=extra}
+  }
+  fx.lastTarget=target;
+  fx.corr*=M.smooth?Math.exp(-dt/100):0;
+  fx.disp=target+fx.corr;
+ }
+ if(!Number.isFinite(fx.disp)){fx.disp=fx.latest?fx.latest.th:th;fx.corr=0;fx.lastTarget=null}
+ if(nv.ok||fx.latest){
+  const ne=Math.abs(nv.th-th)/W, fe=Math.abs(fx.disp-th)/W;
+  samples.push({t,n:ne,f:fe});
+  while(samples.length&&samples[0].t<t-15000)samples.shift();
+ }
+ while(fx.jumps.length&&fx.jumps[0]<t-10000)fx.jumps.shift();
+}
+/* ---------- drawing ---------- */
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function fit(c){const r=c.getBoundingClientRect(),d=devicePixelRatio||1;if(c.width!==Math.round(r.width*d)||c.height!==Math.round(r.height*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d)}const x=c.getContext('2d');x.setTransform(d,0,0,d,0,0);return [x,r.width,r.height]}
+function colors(){const s=getComputedStyle(document.body);return{ink:s.color,grey:css('--grey'),red:'#ff2d55',line:css('--line'),bg:s.backgroundColor}}
+function drawTrack(C){
+ const [x,w,h]=fit($('track'));x.clearRect(0,0,w,h);
+ const cx=w/2,cy=h/2,R=Math.min(w,h)/2-34;
+ x.lineWidth=22;x.strokeStyle=C.line;x.beginPath();x.arc(cx,cy,R,0,7);x.stroke();
+ x.lineWidth=1;x.strokeStyle=C.grey;x.setLineDash([3,7]);x.beginPath();x.arc(cx,cy,R,0,7);x.stroke();x.setLineDash([]);
+ const pos=a=>[cx+R*Math.cos(a-Math.PI/2),cy+R*Math.sin(a-Math.PI/2)];
+ // gap arcs
+ const arc=(a,b,col)=>{x.strokeStyle=col;x.lineWidth=5;x.beginPath();const s=Math.min(a,b)-Math.PI/2,e=Math.max(a,b)-Math.PI/2;x.arc(cx,cy,R,s,e);x.stroke()};
+ if(nv.ok)arc(nv.th,th,C.red+'88');
+ const dot=(a,r,fill,stroke)=>{const [px,py]=pos(a);x.beginPath();x.arc(px,py,r,0,7);if(fill){x.fillStyle=fill;x.fill()}if(stroke){x.lineWidth=4;x.strokeStyle=stroke;x.stroke()}};
+ dot(th,17,null,C.grey);
+ if(nv.ok)dot(nv.th,9,C.red);
+ if(fx.latest)dot(fx.disp,7,C.ink);
+ // centre readout
+ const last=samples[samples.length-1];
+ x.fillStyle=C.ink;x.textAlign='center';x.textBaseline='middle';
+ x.font=`800 ${Math.max(28,R*0.28)}px sans-serif`;
+ x.fillText(last?Math.round(last.f)+' ms':'–',cx,cy-R*0.08);
+ x.font=`500 ${Math.max(13,R*0.07)}px sans-serif`;x.fillStyle=C.grey;
+ x.fillText('fixed client desync now',cx,cy+R*0.12);
+ x.fillStyle=C.red;x.fillText(last?'naive: '+Math.round(last.n)+' ms':'',cx,cy+R*0.25);
+}
+function drawChart(C){
+ const [x,w,h]=fit($('chart'));x.clearRect(0,0,w,h);
+ const L=40,B=20,T=8,iw=w-L-6,ih=h-B-T;
+ const vals=samples.map(s=>s.n).sort((a,b)=>a-b);
+ let ym=Math.max(50,vals[Math.floor(vals.length*0.98)]||50);ym=Math.ceil(ym/50)*50;
+ x.font='12px sans-serif';x.fillStyle=C.grey;x.strokeStyle=C.line;x.lineWidth=1;x.textAlign='right';x.textBaseline='middle';
+ for(let i=0;i<=4;i++){const v=ym*i/4,y=T+ih-ih*i/4;x.beginPath();x.moveTo(L,y);x.lineTo(L+iw,y);x.stroke();x.fillText(Math.round(v)+'',L-6,y)}
+ x.textAlign='center';x.textBaseline='top';
+ for(let s=0;s<=15;s+=5)x.fillText(s===0?'now':'-'+s+'s',L+iw-iw*s/15,T+ih+5);
+ const line=(k,col,wd)=>{x.strokeStyle=col;x.lineWidth=wd;x.beginPath();samples.forEach((s,i)=>{const px=L+iw-(t-s.t)/15000*iw,py=T+ih-Math.min(s[k],ym)/ym*ih;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()};
+ line('n',C.red,1.5);line('f',C.ink,2);
+}
+function stats(){
+ const win=samples.filter(s=>s.t>t-10000);if(win.length<10)return;
+ const agg=k=>{const a=win.map(s=>s[k]).sort((p,q)=>p-q);return{avg:a.reduce((p,q)=>p+q,0)/a.length,p95:a[Math.floor(a.length*0.95)]}};
+ const n=agg('n'),f=agg('f'),g=Math.max(0,1-f.avg/n.avg);
+ $('nAvg').textContent=Math.round(n.avg)+' ms';$('nP95').textContent='worst 5%: '+Math.round(n.p95)+' ms';
+ $('fAvg').textContent=Math.round(f.avg)+' ms';$('fP95').textContent='worst 5%: '+Math.round(f.p95)+' ms';
+ $('gain').textContent=Math.round(g*100)+'%';
+ $('driftnow').textContent=PM.driftMode?'Random drift right now: '+(curDrift>0?'+':'')+Math.round(curDrift)+' ms/s':'';
+ const sn=['Sine','Vel+acc','Damped','Jerk','Shape','Average','Decel','Decel V2','Decel V3'];
+ const ms=x=>(x<10?x.toFixed(2):Math.round(x))+' ms',lz=samples[samples.length-1];
+ $('live').innerHTML=[['Fixed now',ms(lz.f)],['Naive now',ms(lz.n),1],['Fixed avg',ms(f.avg)],['Naive avg',ms(n.avg),1],['Fixed worst',ms(f.p95)],['Naive worst',ms(n.p95),1],['Removed',Math.round(g*100)+'%'],['At 0 ms',Math.round(100*win.filter(s=>Math.round(s.f)===0).length/win.length)+'%'],['CPU (1 core)',Math.round(cpuLoad)+'%'],['Prediction',!M.pred?'off':sn[chosen]]].map(([a,b,r])=>`<div>${a}<b class="${r?'r':''}">${b}</b></div>`).join('');
+ $('pinfo').textContent=!M.pred?'Prediction is off.':err[0]===0?'Scoring the methods...':
+  (shape.ok?'Shape match sees: '+shape.name+', '+(shape.P/1000).toFixed(2)+' s cycle. ':'Shape match: no repeating cycle. ')+(PM.mode===ADAPT?'Adaptive leans on: '+PNAMES[chosen]+'. ':'')+'Recent error: '+sn.map((n,i)=>n+' '+err[i].toFixed(1)+(i===chosen?' ms*':' ms')).join(', ')+' (* = most weight)';
+ $('jumps').textContent='fixed client: '+(fx.jumps.length/10).toFixed(1)+' corrections/s'+(M.smooth?', smoothed':', visible as jumps');
+ const on=FX.filter(f=>M[f.k]).length;
+ $('headline').textContent=on===0?'No fixes on: both clients lag by the full network trip':
+  `Fixes cut desync from ${Math.round(n.avg)} ms to ${Math.round(f.avg)} ms`;
+}
+
+let last=performance.now(),acc=0;
+// CPU warning: how much of one core the simulation uses
+let cpuLoad=0,simMs=0,cpuT0=-1,highN=0,dismissedRate=-1;
+const CPU_WARN=new URLSearchParams(location.search).has('cpuwarntest')?1:40; // warn above this % of one core
+function checkCpu(now){
+ if(cpuT0<0){cpuT0=now;simMs=0;return}
+ if(now-cpuT0<1000)return;
+ const load=cpuLoad=100*simMs/(now-cpuT0);cpuT0=now;simMs=0;
+ $('cpunow').textContent='Simulation CPU: '+Math.round(load)+'% of one core'+(load>CPU_WARN?' (high)':'');
+ highN=!paused&&load>CPU_WARN?highN+1:0;
+ if(highN>=2&&P.rate!==dismissedRate&&$('cpuwarn').style.display!=='grid'){
+  $('cwtext').textContent='The simulation is using about '+Math.round(load)+'% of one CPU core at '+P.rate+' Hz send rate. That can slow down your device or a game running at the same time. Real games send 20 to 128 updates a second, and above a few hundred Hz the results barely change.';
+  $('cpuwarn').style.display='grid';$('cwlower').focus();
+ }
+}
+$('cwlower').addEventListener('click',()=>{P.rate=1600;syncUI();save();$('cpuwarn').style.display='none';highN=0});
+$('cwkeep').addEventListener('click',()=>{dismissedRate=P.rate;$('cpuwarn').style.display='none';highN=0});
+function loop(now){
+ requestAnimationFrame(loop);
+ let dt=Math.min(now-last,50);last=now;
+ if(view!=='sim')return; // only simulate while you're looking at it
+ if(!paused){const t0=performance.now();acc+=dt;let h=2;while(acc>=h){step(h);acc-=h}frame(dt);simMs+=performance.now()-t0}
+ checkCpu(now);
+ const C=colors();drawTrack(C);drawChart(C);
+ if(!paused&&(now|0)%4===0)stats();
+ 
+}
+setInterval(()=>{if(!paused&&view==='sim')stats()},400);
+$('pause').addEventListener('click',e=>{paused=!paused;e.target.textContent=paused?'Resume':'Pause';last=performance.now()});
+$('reset').addEventListener('click',()=>{reset()});
+
+/* ---------- tabs and the live ping ---------- */
+const A=window.Android||null;let pst=null;
+function go(v){view=v;for(const x of document.querySelectorAll('.view'))x.classList.toggle('on',x.id==='v-'+v);for(const b of document.querySelectorAll('nav button'))b.setAttribute('aria-selected',String(b.dataset.v===v));scrollTo(0,0);if(v==='ping')poll()}
+document.querySelector('nav').addEventListener('click',e=>{const b=e.target.closest('button');if(b)go(b.dataset.v)});
+function poll(){
+ if(!A||view!=='ping'||document.hidden)return;
+ const s=pst=JSON.parse(A.state()),r=x=>Math.round(x);
+ $('p-now').textContent=!s.n?'-':s.last<0?'lost':r(s.last);
+ $('p-state').textContent=s.running?'Running, also in the background':'Stopped';
+ $('p-toggle').textContent=s.running?'Stop':'Start';$('p-toggle').classList.toggle('primary',!s.running);
+ $('p-live').innerHTML=[['Usual ping',r(s.ping)+' ms'],['Jitter',r(s.jitter)+' ms'],['Worst 5%',r(s.worst)+' ms'],['Highest',r(s.max)+' ms'],['Lost',s.loss.toFixed(1)+'%',s.loss>=1],['Lag spikes',s.spikes,s.spikes>0]].map(([a,b,x])=>`<div>${a}<b class="${x?'r':''}">${b}</b></div>`).join('');
+ $('p-verdict').textContent=s.running||s.n?s.verdict:'Press Start to measure your connection.';
+ $('p-auto').checked=s.auto;$('p-alerts').checked=s.alerts;if(document.activeElement!==$('p-host'))$('p-host').value=s.host;
+ $('p-use').disabled=s.n-s.loss*s.n/100<10;$('p-share').disabled=!s.n;
+ const [x,w,h]=fit($('pchart')),C=colors(),mx=Math.max(60,...s.recent)*1.1,bw=w/120;x.clearRect(0,0,w,h);
+ x.strokeStyle=C.line;x.fillStyle=C.grey;x.font='12px sans-serif';x.textBaseline='bottom';
+ for(const q of [0.5,1]){const y=h-(h-16)*q;x.beginPath();x.moveTo(0,y);x.lineTo(w,y);x.stroke();x.fillText(r(mx*q)+' ms',0,y)}
+ s.recent.forEach((v,i)=>{const px=w-(s.recent.length-i)*bw,bh=v<0?h-16:Math.max(2,v/mx*(h-16));x.fillStyle=v<0?C.red:v>s.ping+80?'#ffc400':C.ink;x.fillRect(px,h-bh,Math.max(1,bw-1),bh)});
+}
+setInterval(poll,1000);
+$('p-toggle').addEventListener('click',()=>{if(!A)return;pst&&pst.running?A.stop():A.start();setTimeout(poll,300)});
+$('p-share').addEventListener('click',()=>A&&A.share());
+$('p-auto').addEventListener('change',e=>A&&A.set('auto',e.target.checked));
+$('p-alerts').addEventListener('change',e=>A&&A.set('alerts',e.target.checked));
+$('p-hostset').addEventListener('click',()=>{$('p-host').blur();if(A)$('p-hostmsg').textContent=A.host($('p-host').value.trim())?'Saved. The numbers restart with the new server.':'That address doesn\'t look right. Use something like 1.1.1.1 or example.com.'});
+$('p-host').addEventListener('keydown',e=>{if(e.key==='Enter')$('p-hostset').click()});
+$('p-use').addEventListener('click',()=>{if(!pst)return;P.lat=Math.min(250,Math.round(pst.ping/2*10)/10);P.jit=Math.round(pst.jitter*10)/10;P.loss=Math.min(30,Math.round(pst.loss*10)/10);syncUI();save();go('sim')});
+
+go(A?'ping':'sim');syncUI();requestAnimationFrame(loop);
+}
+</script>
+</body></html>

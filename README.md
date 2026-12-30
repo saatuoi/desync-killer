@@ -82,3 +82,7 @@ Found a bug or have an idea? Message me on X or [open an issue](https://github.c
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Android
+
+The `android/` folder has the Android version (Android 6 and up): a live ping monitor that keeps running in a notification while you're in other apps, plus the Desync sim. Like the Windows app, it never touches your games or their traffic. `android/build.sh` builds the APK on Ubuntu or Debian; you need your own signing key.

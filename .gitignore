@@ -1,2 +1,5 @@
 dist/
 *.exe
+*.apk
+*.jks
+*.keystore
