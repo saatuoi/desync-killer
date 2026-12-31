@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("5.0.0.0")]
+[assembly: AssemblyVersion("5.1.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -86,14 +86,14 @@ class Sim
     public static volatile double[] MyTable; public static double MyFreq = 1; // the Wave creator's wave, one cycle, values -1..1
     public static readonly string[] MoveNames = { "Smooth (driving)", "Dodging (random chase)", "Sine wave", "Damped sine wave", "Triangle wave",
         "Square wave", "Rectangular wave", "Sawtooth wave", "Pulse (dash bursts)", "Step (holds a speed)", "Complex wave", "Arbitrary (staircase)", "Saatuoi wave", "All waves mixed", "Complex 2", "Chainsaw", "My wave (Wave creator)",
-        "Real player (strafing)", "Real player (jumping)" };
-    public const int REALX = 17, REALY = 18;
+        "Real player (strafing)", "Real player (jumping)", "Real player 2 (strafing)" };
+    public const int REALX = 17, REALY = 18, REALX2 = 19;
 
     // what "Shape match" found in the latest movement
     public bool ShapeOK; public double ShapeP, ShapeCorr; public string ShapeName = "";
     double[] grid; double gridT0, lastFit; const double GD = 10; // speed history, one value per 10 ms
 
-    // a real Roblox player, tracked from a 23 s gameplay clip: speed left-right and up-down, 60 values a second, in 0.1 studs/s.
+    // real Roblox players, tracked from two gameplay clips (23 s and 6 s): speed left-right and up-down, 60 values a second, in 0.1 studs/s.
     // Normal run speed (16 studs/s) counts as speed 1 here.
     static readonly double[] realX = ParseReal("21,132,218,279,315,326,305,259,205,158,110,76,51,-11,-49,-109,-159,-199,-207,-203,-213,-255,-282,-300,-315,-305,-283,-244,-218,-232,-229,-222,-243,-225,-242,-262,-257,-269,-290,-289,-273,-22" +
         "2,-162,-137,-112,-103,-113,-135,-136,-134,-147,-171,-169,-187,-191,-197,-220,-221,-219,-229,-218,-218,-247,-251,-246,-256,-235,-274,-312,-293,-296,-295,-293,-312,-318,-299,-280,-219,-175,-18" +
@@ -127,6 +127,14 @@ class Sim
         "5,74,78,64,51,51,39,26,20,14,13,5,-15,-35,-63,-110,-139,-161,-195,-219,-234,-221,-221,-241,-232,-173,-102,-15,80,136,150,96,56,30,-5,-42,-56,-76,-108,-144,-180,-213,-237,-214,-181,-149,-132," +
         "-118,-88,-75,-34,13,64,92,134,175,199,191,196,190,184,173,177,196,204,193,182,193,179,165,156,177,190,183,183,189,174,110,33,-6,-74,-128,-168,-159,-165,-179,-182,-150,-138,-157,-146,-131,-10" +
         "5,-89,-55,-27,-1,22,43,61,75"),
+        realX2 = ParseReal("128,51,-15,-71,-115,-148,-170,-182,-182,-172,-139,-93,-19,44,95,115,100,97,76,29,-35,-91,-137,-179,-202,-215,-200,-189,-181,-172,-184,-177,-161,-103,-95,-130,-183,-238,-272,-297,-297,-281,-2" +
+        "58,-219,-166,-100,-25,19,38,24,-32,-115,-163,-186,-189,-171,-139,-92,-43,6,61,116,152,178,182,189,165,113,49,-19,-66,-105,-88,-33,51,143,233,313,351,348,315,255,196,108,19,-63,-127,-137,-146" +
+        ",-170,-207,-243,-271,-256,-211,-143,-66,11,74,113,113,130,123,95,51,-7,-17,-1,25,73,121,150,163,166,171,173,163,147,131,120,123,126,121,114,82,64,49,27,36,65,112,159,194,220,239,241,243,233," +
+        "207,156,86,17,-33,-109,-169,-218,-266,-292,-311,-318,-307,-281,-243,-204,-176,-143,-103,-55,-16,4,11,28,32,23,-11,-49,-73,-89,-104,-111,-108,-96,-77,-60,-35,-21,-17,-24,-37,-65,-87,-94,-81,-" +
+        "72,-63,-53,-32,-18,-15,-19,-31,-47,-76,-92,-103,-116,-120,-116,-121,-130,-138,-135,-127,-110,-90,-54,-18,12,44,66,83,99,104,113,111,109,107,102,98,95,94,87,68,57,54,58,64,74,84,93,103,107,11" +
+        "0,99,82,61,34,10,-12,-25,-24,-29,-30,-25,-16,3,16,21,36,46,61,80,105,132,145,158,163,163,163,163,160,148,135,113,96,78,49,22,-3,-29,-53,-62,-56,-59,-67,-81,-99,-112,-127,-133,-146,-151,-150," +
+        "-149,-143,-139,-137,-142,-151,-162,-158,-141,-102,-55,-24,3,46,86,139,177,205,227,229,225,212,198,176,145,114,97,85,83,106,126,125,126,110,94,85,77,82,94,108,126,146,163,167,160,145,128,104," +
+        "80,59,34,18,2,-19,-38,-62,-85,-92,-92,-80,-55,-27,6,42,68,90,98,102,100,94,82,75,66,54,52,33,30,28,28,30,36,45,59,76,99"),
         realY = ParseReal("88,-6,-86,-153,-207,-248,-257,-286,-295,-344,-369,-441,-535,-560,-527,-416,-274,-99,8,78,60,43,33,26,26,22,14,9,9,11,11,11,12,11,8,12,18,24,22,18,-8,42,126,211,336,442,457,437,361,314,310,27" +
         "2,247,248,202,143,120,76,68,20,-14,-53,-88,-120,-122,-154,-167,-230,-282,-284,-308,-370,-444,-463,-438,-332,-217,-51,53,58,21,3,10,10,11,11,18,11,0,-10,-16,-15,-8,1,11,16,10,9,9,10,16,10,0,-" +
         "9,-20,-15,-1,17,24,31,27,24,19,12,6,8,1,-6,-4,-9,-14,-18,-12,-12,-10,-19,-28,-36,-39,-31,-14,-7,-12,-11,-11,-16,-15,0,21,25,18,12,5,-3,-10,-13,-6,-8,-19,-10,0,10,17,16,11,0,-11,-16,-12,-17,-" +
@@ -276,6 +284,7 @@ class Sim
             case 14: return W * (0.4 + 1.5 * (2 * SegShape(4, ph) - 1)); // Complex 2: your three sharp spikes, once per second
             case REALX: return RealSpeed(realX, t);
             case REALY: return RealSpeed(realY, t);
+            case REALX2: return RealSpeed(realX2, t);
             case 15: return W * (0.4 + 1.5 * (2 * Math.Min(1, (SegShape(5, ph) - 0.075) / 0.585) - 1)); // Chainsaw: your jagged teeth on a hump, stretched to full height
             case 16: // My wave: the wave made in the Wave creator tab
             {
@@ -586,7 +595,7 @@ class Sim
     static readonly double[] V5R = { 1, 10, 20, 35, 60, 100, 180, 350, 1e9 }; // response times to try, ms
     readonly double[] v5Cost = new double[V5R.Length * 2 + 1]; // the last one is the learned guess
     double v5Lo, v5Hi, v5LoM, v5HiM; // slowest and fastest this player has gone lately, without and with some room to spare
-    const double V5Mem = 5000, V5Beta = 1, V5E0 = 4, V5Margin = 0.15, V5Win = 8000, V5Ridge = 1000, V5LMem = 12000;
+    const double V5Mem = 5000, V5Beta = 1, V5E0 = 4, V5Margin = 0.15, V5Win = 8000, V5LMem = 12000, V5Ridge = 1000;
     double GuessV5(int c, Snap s, double age)
     {
         if (c == V5R.Length * 2) { if (age <= 0) return s.Th + s.W * age; Features(s, age); double y = 0; for (int i = 0; i < LN; i++) y += lb[i] * lx[i]; return s.Th + y * W; }
@@ -606,13 +615,22 @@ class Sim
         return s.Th + s.W * age + d * (age - rr * (1 - Math.Exp(-age / Math.Max(1, rr))));
     }
     // the learned guess: a small weighted least-squares fit, updated with every new update and slowly forgetting old ones
-    const int LN = 5;
-    static readonly double[] LPrior = { 1, 0, 0.4, 0, 0 }; // before it has learned anything: speed carries on, acceleration fades
+    const int LN = 9;
+    // what it believes before it has learned anything about this player: fitted on the two real players (leaving out half of the first clip as a test)
+    static readonly double[] LPrior = { 1.08, -0.32, 0.64, -0.11, 0, -0.05, 0.25, 0.01, 0.03 };
     readonly double[] lx = new double[LN], lb = (double[])LPrior.Clone(), lxy = new double[LN]; readonly double[,] lxx = new double[LN, LN];
+    Snap back, backOf;
     void Features(Snap s, double h) // everything in ms of motion
     {
         double H = h / 50, w = s.W / W * h, a = s.A / W * h * h;
         lx[0] = w; lx[1] = w * H; lx[2] = a; lx[3] = a * H; lx[4] = (s.Dec2 ? s.Vbar2 / W : 0) * h * H;
+        if (s != backOf) // what the player was doing about 50 ms before this update
+        {
+            backOf = s; back = null; double best = 26;
+            for (int i = recv.Count - 1; i >= 0 && recv[i].T > s.T - 90; i--) { double g = Math.Abs(recv[i].T - (s.T - 50)); if (g < best) { best = g; back = recv[i]; } }
+        }
+        double w1 = (back != null ? back.W : s.W - s.A * 50) / W * h, a1 = (back != null ? back.A : s.A) / W * h * h;
+        lx[5] = w1; lx[6] = w1 * H; lx[7] = a1; lx[8] = a1 * H;
     }
     void LearnLine(Snap q, Snap s, double keep)
     {
@@ -653,7 +671,7 @@ class Sim
     }
     void ResetV5()
     {
-        Array.Clear(v5Cost, 0, v5Cost.Length); Array.Clear(lxx, 0, lxx.Length); Array.Clear(lxy, 0, LN); Array.Copy(LPrior, lb, LN);
+        Array.Clear(v5Cost, 0, v5Cost.Length); Array.Clear(lxx, 0, lxx.Length); Array.Clear(lxy, 0, LN); Array.Copy(LPrior, lb, LN); back = backOf = null;
         v5Lo = v5Hi = v5LoM = v5HiM = 0; v5Fwd.Clear(); v5Back.Clear(); v5Clock = false;
     }
     void LearnV5(Snap s)
@@ -944,7 +962,7 @@ class Sim
         double th0 = Th;
         if (Move == 0) Th += Omega(T) * h;
         else if (Move == CUSTOM || Move == MIX) StepCustom(h);
-        else if (Move == REALX || Move == REALY) { double nw = ShapeTarget(T); curA = (nw - curW) / h; curW = nw; Th += curW * h; }
+        else if (Move == REALX || Move == REALY || Move == REALX2) { double nw = ShapeTarget(T); curA = (nw - curW) / h; curW = nw; Th += curW * h; }
         else
         {
             double target, tau = Move == 14 || Move == 15 || Move == 16 ? 5 : 25; // speeds can't change instantly, so sharp corners get slightly rounded (less for your hand-drawn waves)
@@ -1019,7 +1037,7 @@ class Sim
         double sum = 0, wsum = 0, best = 0; int bi = 1;
         for (int i = 0; i < NM; i++)
         {
-            double w = 1 / (Err[i] * Err[i] + 0.01);
+            double w = 1 / (Err[i] * Err[i] + 0.01); w *= w; // squared: trust the best ones clearly more
             sum += w * Predict(i, s, b, age); wsum += w;
             if (w > best) { best = w; bi = i; }
         }
@@ -1040,7 +1058,7 @@ class Sim
                 if (Math.Abs(extra) > W * 15) { Jumps.Add(T); if (Smooth) corr -= extra; }
             }
             lastTarget = target; shownSnap = Latest;
-            corr *= Smooth ? Math.Exp(-dt / (PredMode >= V5 ? 12 : 100)) : 0; // V5 and Adaptive catch up sooner
+            corr *= Smooth ? Math.Exp(-dt / (PredMode >= V5 ? 8 : 100)) : 0; // V5 and Adaptive catch up sooner
             Disp = target.Value + corr;
         }
         if (double.IsNaN(Disp) || double.IsInfinity(Disp)) { Disp = Latest != null ? Latest.Th : Th; corr = 0; lastTarget = null; }
@@ -1287,7 +1305,7 @@ class MainForm : Form
         "Sequence numbers ignore late, out-of-order updates",
         "Projects the last update forward to now. Pick the method below",
         "Each packet repeats the last 2 snapshots, so one loss costs nothing",
-        "Blends corrections over ~100 ms (~12 ms with V5 and Adaptive) so the marker never jumps" };
+        "Blends corrections over ~100 ms (~8 ms with V5 and Adaptive) so the marker never jumps" };
 
     static readonly string[] PName = { "LAN", "Home Wi-Fi", "4G mobile", "Bad Wi-Fi", "Satellite" };
     static readonly double[,] PVal = { { 2, 1, 0 }, { 25, 10, 1 }, { 70, 30, 2 }, { 120, 70, 8 }, { 250, 40, 3 } };
@@ -1329,7 +1347,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "5.0";
+    const string AppVersion = "5.1";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
