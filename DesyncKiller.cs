@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("4.2.0.0")]
+[assembly: AssemblyVersion("4.3.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -70,12 +70,13 @@ class Sim
     public const double W = 2 * Math.PI / 6000; // mean angular speed, rad per ms
 
     // prediction methods: 0 sine wave, 1 velocity+acceleration, 2 damped, 3 jerk-aware, 4 shape match, 5 average speed, 6 velocity+deceleration,
-    // 7 velocity+deceleration V2 (slower, steadier), 8 velocity+deceleration V3 (V2 + capped acceleration), 9 adaptive (blend of 0-8)
-    public const int NM = 9, ADAPTIVE = 9;
+    // 7 velocity+deceleration V2 (slower, steadier), 8 velocity+deceleration V3 (V2 + capped acceleration),
+    // 9 velocity+deceleration V4 (learns how fast this player reacts), 10 adaptive (blend of 0-9)
+    public const int NM = 10, ADAPTIVE = 10;
     public int PredMode = ADAPTIVE;
     public static volatile bool MultiCore = true; // split the Shape match cycle search across all cores
-    public static readonly string[] PredNames = { "Sine wave", "Velocity + acceleration", "Damped", "Jerk-aware", "Shape match (any wave)", "Average speed (last 100 ms)", "Velocity + deceleration", "Velocity + deceleration V2 (steady)", "Velocity + deceleration V3 (steady + turns)", "Adaptive (best of all)" };
-    public static readonly string[] ShortNames = { "Sine", "Vel+acc", "Damped", "Jerk", "Shape", "Average", "Decel", "Decel V2", "Decel V3" };
+    public static readonly string[] PredNames = { "Sine wave", "Velocity + acceleration", "Damped", "Jerk-aware", "Shape match (any wave)", "Average speed (last 100 ms)", "Velocity + deceleration", "Velocity + deceleration V2 (steady)", "Velocity + deceleration V3 (steady + turns)", "Velocity + deceleration V4 (learns the player)", "Adaptive (best of all)" };
+    public static readonly string[] ShortNames = { "Sine", "Vel+acc", "Damped", "Jerk", "Shape", "Average", "Decel", "Decel V2", "Decel V3", "V4" };
     public readonly double[] Err = new double[NM]; // recent error of each method, ms of motion
     public int Chosen = 1;
     const double TauD = 150;                       // how fast "Damped" lets acceleration fade, ms
@@ -153,7 +154,7 @@ class Sim
         NvTh = 0; NvOk = false; Latest = null; fxOff = 0; pings = new List<PingS>(); corr = 0; lastTarget = null;
         Disp = 0; Jumps = new List<double>(); Samples = new List<Sample>();
         hostHist = new List<Snap>(); nextJumbo = 0; JumboSent = JumboLost = JumboFirst = 0;
-        recv = new List<Snap>(); ageEst = 100; dec2Inv = -1; for (int i = 0; i < NM; i++) Err[i] = 0;
+        recv = new List<Snap>(); ageEst = 100; dec2Inv = -1; resp = 150; Array.Clear(respCost, 0, respCost.Length); for (int i = 0; i < NM; i++) Err[i] = 0;
         curW = W; curA = 0; dodgeTarget = W; dodgeUntil = 0; stepLevel = W; stepUntil = 0; momW = W; momA = 0;
         SegIdx = 0; segStart = 0; segLen = 0;
         ShapeOK = false; ShapeName = ""; grid = null; lastFit = -1e9;
@@ -332,6 +333,13 @@ class Sim
                 double c = acc + d0 / tau;
                 return s.Th + s.Vbar2 * age + d0 * tau * (1 - e) + c * tau * tau * (1 - e * (1 + age / tau));
             }
+            case 9: // velocity + deceleration V4: a change of speed fades out over the player's own response time, learned from their updates
+            {
+                double r = resp, acc = s.A;
+                // cap: one change can't be bigger than three typical speed swings (stops spiky waves from throwing it off)
+                if (s.Dec2) { double amax = 3 * s.Sv2 / Math.Min(r, 200); acc = Math.Max(-amax, Math.Min(amax, acc)); }
+                return r > 5000 ? s.Th + s.W * age + 0.5 * acc * age * age : s.Th + s.W * age + acc * r * (age - r * (1 - Math.Exp(-age / r)));
+            }
             case 5: // average speed over the last ~100 ms: fast wiggles cancel out
             {
                 Snap o = null;
@@ -458,6 +466,26 @@ class Sim
         return best >= 0.85 ? TplNames[bk] : "Complex wave";
     }
 
+    // V4: try a range of response times on every new update, and keep the one that would have predicted this player best.
+    // The error is counted on a log scale, so a sudden turn nobody could see coming doesn't spoil what was learned.
+    static readonly double[] RespTry = { 8, 12, 17, 25, 35, 50, 60, 75, 100, 150, 250, 500, 1e9 };
+    readonly double[] respCost = new double[RespTry.Length];
+    double resp = 150;
+    void FitResponse(Snap s)
+    {
+        Snap p = Before(s);
+        if (p == null || s.T - p.T < 0.5 || s.T - p.T > 250) return;
+        double dt = s.T - p.T, keep = Math.Exp(-dt / RespMemory); int best = 0;
+        for (int i = 0; i < RespTry.Length; i++)
+        {
+            double r = RespTry[i], dw = r > 5000 ? p.A * dt : p.A * r * (1 - Math.Exp(-dt / r));
+            respCost[i] = respCost[i] * keep + Math.Log(1 + Math.Abs(p.W + dw - s.W) / (0.01 * W));
+            if (respCost[i] < respCost[best]) best = i;
+        }
+        resp = RespTry[best];
+    }
+    const double RespMemory = 5000; // ms: older updates count less and less
+
     // V2 deceleration fit: the player's normal speed over 4 s (instead of 2 s), and a settle time that is fitted
     // over 4 s and then blended slowly from update to update, so the prediction stays steady instead of jumping around
     double dec2Inv = -1;
@@ -480,6 +508,7 @@ class Sim
     // sine fit: average speed, and how fast speed swings around it (jerk = -k^2 * (speed - average))
     void FitWave(Snap s)
     {
+        FitResponse(s);
         FitDecel2(s);
         double vm = 0; int n = 0, first = recv.Count;
         for (int i = recv.Count - 1; i >= 0 && recv[i].T > s.T - 2000; i--) { if (recv[i].T <= s.T) { vm += recv[i].W; n++; } first = i; }
@@ -1021,7 +1050,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "4.2";
+    const string AppVersion = "4.3";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1670,7 +1699,8 @@ class MainForm : Form
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = iv == 6 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(5, iv)); continue; } // version 3.1 and earlier
                 if (k == "pred4" && int.TryParse(v, out iv)) { sim.PredMode = iv == 7 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(6, iv)); continue; } // version 3.7 and earlier
                 if (k == "pred5" && int.TryParse(v, out iv)) { sim.PredMode = iv == 8 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(7, iv)); continue; } // version 3.8
-                if (k == "pred6" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
+                if (k == "pred6" && int.TryParse(v, out iv)) { sim.PredMode = iv == 9 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(8, iv)); continue; } // version 3.9 to 4.2
+                if (k == "pred7" && int.TryParse(v, out iv)) { sim.PredMode = Math.Max(0, Math.Min(Sim.ADAPTIVE, iv)); continue; }
                 if (k == "dodge") { sim.Move = on ? 1 : 0; continue; }
                 if (k == "overclock") { overclock = on; continue; }
                 if (k == "multicore") { Sim.MultiCore = on; continue; }
@@ -1713,7 +1743,7 @@ class MainForm : Form
             lines.Add("closetotray=" + (setCloseToTray ? "1" : "0"));
             lines.Add("notify=" + (setNotify ? "1" : "0"));
             lines.Add("log=" + (setLog ? "1" : "0"));
-            lines.Add("pred6=" + sim.PredMode);
+            lines.Add("pred7=" + sim.PredMode);
             lines.Add("move=" + sim.Move);
             lines.Add("segspeed=" + sim.SegSpeed);
             lines.Add("segflip=" + sim.Flip);
