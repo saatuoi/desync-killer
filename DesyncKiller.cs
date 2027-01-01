@@ -27,7 +27,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Connection tests and fixes for gaming, and a network desync simulator")]
-[assembly: AssemblyVersion("6.0.0.0")]
+[assembly: AssemblyVersion("6.1.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -1332,14 +1332,26 @@ class NetResult
         return 0;
     }
 
+    // the fair test: short turns with the setting off and on. 1 = on is better, -1 = on is worse, 0 = no clear difference
+    public static int CompareTurns(List<NetResult> off, List<NetResult> on)
+    {
+        double[] a = new double[off.Count], b = new double[on.Count]; double ma = 0, mb = 0;
+        for (int i = 0; i < a.Length; i++) { a[i] = off[i].Wobble; ma += a[i] / a.Length; }
+        for (int i = 0; i < b.Length; i++) { b[i] = on[i].Wobble; mb += b[i] / b.Length; }
+        double d = ma - mb, need = Math.Max(1, 3 * Math.Sqrt(Se2(a) + Se2(b)));
+        return d > need ? 1 : d < -need ? -1 : 0;
+    }
+    public static double AvgLate(List<NetResult> l) { double s = 0; foreach (NetResult r in l) s += r.LatePct; return l.Count > 0 ? s / l.Count : 0; }
+
     // what the spikes point to, in plain words
     public string Cause()
     {
         if (Late < 3) return "";
         if (!RouterOk) return "Your router doesn't answer pings, so I can't tell if the spikes start at home or further out.";
+        string n = LateHome + " of " + Late + " late packets were late at your router too. ";
         return LateHome * 2 >= Late
-            ? "Most spikes hit your router at the same moment, so the problem is at home: Wi-Fi, or something using your internet. A cable is the best fix."
-            : "Your router stayed steady during most spikes, so the problem is past your home: your internet provider, or downloads filling up your connection.";
+            ? n + "So it starts at home, on the Wi-Fi between this PC and the router or on a busy router, before your internet provider."
+            : n + "So most of it starts past your router: your internet provider, or something filling up your internet.";
     }
 
     public static NetResult Measure(IPAddress host, IPAddress router, int seconds, Action<int> secondsLeft, Func<bool> cancel)
@@ -1432,6 +1444,36 @@ class WifiSteady
         }
         catch (DllNotFoundException) { return "No Wi-Fi on this PC, so there's nothing to change"; }
         catch (Exception ex) { return "Couldn't change it: " + ex.Message; }
+    }
+    // for the fair test: switch it off and on again without forgetting the original settings
+    public void Flip(bool on) { foreach (Old o in old) { Set(o.G, StreamOp, on ? 1 : o.Stream == 1 ? 1 : 0); Set(o.G, ScanOp, on ? 0 : o.Scan == 0 ? 0 : 1); } }
+
+    // the Wi-Fi channel in use, or 0 if not on Wi-Fi. Needs no special permission (signal strength would ask for your location)
+    public static int Channel()
+    {
+        WifiSteady w = new WifiSteady();
+        try
+        {
+            int neg; if (WlanOpenHandle(2, IntPtr.Zero, out neg, out w.h) != 0) { w.h = IntPtr.Zero; return 0; }
+            foreach (Guid g0 in Connected(w.h))
+            {
+                Guid g = g0; int size; IntPtr d; if (WlanQueryInterface(w.h, ref g, 8, IntPtr.Zero, out size, out d, IntPtr.Zero) != 0) return -1;
+                int v = size >= 4 ? Marshal.ReadInt32(d) : -1; WlanFreeMemory(d); return v;
+            }
+        }
+        catch { }
+        finally { w.Close(); }
+        return 0;
+    }
+    // what that means for gaming. mbps = the link speed between this PC and the router
+    public static string Advice(int channel, double mbps)
+    {
+        if (channel == 0) return "";
+        string sp = mbps > 0 ? ", link speed " + Math.Round(mbps) + " Mbps" : "";
+        if (channel < 0) return "You're on Wi-Fi" + sp + ". A cable to the router is steadier.";
+        if (channel <= 14 && mbps <= 600) return "You're on 2.4 GHz Wi-Fi (channel " + channel + sp + "). That's the crowded band, shared with neighbors, Bluetooth and microwaves. Switch to your router's 5 GHz network, or use a cable.";
+        if (channel <= 14) return "You're on Wi-Fi channel " + channel + sp + ", which looks like the 6 GHz band: the best one. Only a cable is steadier.";
+        return "You're on 5 or 6 GHz Wi-Fi (channel " + channel + sp + "), which is the right choice. " + (mbps > 0 && mbps < 200 ? "The link speed is low, so the signal is probably weak: move closer to the router, or use a cable." : "If spikes keep coming, move closer to the router or use a cable.");
     }
     public void TurnOff()
     {
@@ -1693,7 +1735,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "6.0";
+    const string AppVersion = "6.1";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -2244,7 +2286,7 @@ class MainForm : Form
         gNet.Visible = m < 2; gActs.Visible = m < 2;
         gFix0.Visible = m == 0; gTest0.Visible = m == 0;
         gFix1.Visible = m == 1; gRB.Visible = m == 2;
-        if (m == GM) { gmRx = -1; RefreshApps(); }
+        if (m == GM) { gmRx = -1; RefreshApps(); RefreshAdvice(); }
         for (int i = 0; i < modeBtns.Length; i++)
         {
             modeBtns[i].BackColor = i == m ? Ink : BG;
@@ -3493,7 +3535,7 @@ class MainForm : Form
     readonly WifiSteady wifi = new WifiSteady();
     bool gmOn, gmWantWifi = true, gmWantPause = true, gmRepair; volatile bool gmBusy, gmCancel; int gmRun;
     NetResult gmBefore, gmNow; string gmWifiText = "", gmPauseErr;
-    Button gmBtn, gmTest; Label gmState, gmVerdict, gmWifiLbl, gmPauseLbl, gmSpeed, gmAppInfo; CheckBox gmWifiBox, gmPauseBox;
+    Button gmBtn, gmTest, gmFair; Label gmAdvice; Label gmState, gmVerdict, gmWifiLbl, gmPauseLbl, gmSpeed, gmAppInfo; CheckBox gmWifiBox, gmPauseBox;
     DBPanel gmChart; Label[,] gmCells; TableLayoutPanel gmApps;
     long gmRx = -1, gmTx; double gmSpeedAt; volatile bool gmSpeedBusy;
 
@@ -3510,7 +3552,8 @@ class MainForm : Form
         FlowLayoutPanel row = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0) };
         gmBtn = Btn("Turn on Game mode"); gmBtn.Font = new Font("Segoe UI", 12f, FontStyle.Bold); gmBtn.Padding = new Padding(Px(10), Px(4), Px(10), Px(4)); gmBtn.Click += (s, e) => ToggleGame();
         gmTest = Btn("Test only"); gmTest.FlatAppearance.BorderSize = 1; gmTest.Padding = new Padding(Px(8), Px(5), Px(8), Px(5)); gmTest.Click += (s, e) => { if (!gmBusy) RunGame(false); };
-        row.Controls.Add(gmBtn); row.Controls.Add(gmTest); v.Controls.Add(row);
+        gmFair = Btn("Fair Wi-Fi test (80 s)"); gmFair.FlatAppearance.BorderSize = 1; gmFair.Padding = new Padding(Px(8), Px(5), Px(8), Px(5)); gmFair.Visible = false; gmFair.Click += (s, e) => { if (!gmBusy) RunFair(); };
+        row.Controls.Add(gmBtn); row.Controls.Add(gmTest); row.Controls.Add(gmFair); v.Controls.Add(row);
         gmState = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 10.5f), Margin = new Padding(Px(2), Px(4), 0, Px(6)), Text = "Off. Takes about 35 seconds to turn on, because it tests your connection twice." };
         v.Controls.Add(gmState);
 
@@ -3525,6 +3568,8 @@ class MainForm : Form
         v.Controls.Add(new Label { Text = "Did it help?", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(14), 0, Px(4)) });
         gmVerdict = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 11f, FontStyle.Bold), Margin = new Padding(Px(2), 0, 0, Px(8)), Text = "No test yet." };
         v.Controls.Add(gmVerdict);
+        gmAdvice = new Label { AutoSize = true, MaximumSize = new Size(W, 0), ForeColor = Grey, Margin = new Padding(Px(2), 0, 0, Px(8)) };
+        v.Controls.Add(gmAdvice);
         TableLayoutPanel tb = new TableLayoutPanel { ColumnCount = 3, RowCount = 6, Width = W, Height = Px(28) * 6, Margin = new Padding(0) };
         tb.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56)); tb.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22)); tb.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22));
         string[] rn = { "", "Usual ping", "Jitter (change from packet to packet)", "Late packets (over 10 ms slower, or lost)", "Lost packets", "Ping to your own router" };
@@ -3619,13 +3664,64 @@ class MainForm : Form
         });
         th.IsBackground = true; th.Start();
     }
+    // Is Steady Wi-Fi helping here? Eight turns of 8 seconds, off and on in a balanced order, so a random burst can't decide it alone
+    void RunFair()
+    {
+        int run = ++gmRun; gmBusy = true; gmCancel = false; string host = rbHost != null && rbHost.Text.Trim().Length > 0 ? rbHost.Text.Trim() : "1.1.1.1";
+        ShowGameParts(); gmVerdict.Text = "Running the fair Wi-Fi test. Use your PC as normal...";
+        Func<bool> stop = () => gmCancel || run != gmRun;
+        Thread th = new Thread(() =>
+        {
+            List<NetResult> off = new List<NetResult>(), on = new List<NetResult>();
+            try
+            {
+                IPAddress ip; if (!IPAddress.TryParse(host, out ip)) ip = Dns.GetHostAddresses(host)[0];
+                IPAddress router = RouterAddress(); bool[] plan = { false, true, true, false, true, false, false, true };
+                for (int i = 0; i < 8; i++)
+                {
+                    bool o = plan[i]; int n = i + 1;
+                    Ui(() => { if (!stop()) wifi.Flip(o); });
+                    for (int k = 0; k < 20; k++) { if (stop()) return; Thread.Sleep(100); } // let the Wi-Fi settle first
+                    NetResult r = NetResult.Measure(ip, router, 8, sec => Ui(() => { if (!stop()) gmState.Text = "Turn " + n + " of 8: Steady Wi-Fi " + (o ? "on" : "off") + "...  " + sec + " s"; }), stop);
+                    if (r == null) return;
+                    (o ? on : off).Add(r);
+                }
+                Ui(() => { if (!stop()) FairDone(off, on); });
+            }
+            catch (Exception ex) { string m = ex.Message; Ui(() => { if (stop()) return; wifi.Flip(true); gmBusy = false; gmState.Text = "Couldn't finish the test: " + m; ShowGameParts(); ShowGameResult(); }); }
+        });
+        th.IsBackground = true; th.Start();
+    }
+    static string FairText(int c, double off, double on)
+    {
+        string n = " Late packets: " + F0(off) + "% with it off, " + F0(on) + "% with it on.";
+        return c > 0 ? "Fair test: Steady Wi-Fi helps on this PC, so it stays on." + n
+            : c < 0 ? "Fair test: Steady Wi-Fi makes it worse on this PC, so I turned it off and unticked it." + n
+            : "Fair test: no clear difference, so Steady Wi-Fi isn't the cause or the cure. It stays on." + n;
+    }
+    void FairDone(List<NetResult> off, List<NetResult> on)
+    {
+        int c = NetResult.CompareTurns(off, on);
+        if (c < 0) { wifi.TurnOff(); gmWifiText = "Off: the fair test showed it makes your Wi-Fi worse"; gmWantWifi = false; gmWifiBox.Checked = false; SaveSettings(); } else wifi.Flip(true);
+        gmBusy = false; gmState.Text = "On. Keep Desync Killer open (the tray is fine) while you play. Turn it off when you're done.";
+        ShowGameParts(); gmVerdict.Text = FairText(c, NetResult.AvgLate(off), NetResult.AvgLate(on));
+    }
+    void RefreshAdvice()
+    {
+        ThreadPool.QueueUserWorkItem(o =>
+        {
+            int ch = WifiSteady.Channel(); double mb = 0;
+            foreach (NetworkInterface ni in ActiveAdapters()) { if (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) { try { mb = ni.Speed / 1e6; } catch { } } }
+            string t = WifiSteady.Advice(ch, mb); Ui(() => gmAdvice.Text = t);
+        });
+    }
     static string TryPause() { try { return DownloadPause.TurnOn(); } catch (Exception ex) { return "Couldn't pause: " + ex.Message; } }
 
     void GameDone(string host)
     {
         gmBusy = false; gmState.ForeColor = Ink;
         gmState.Text = gmOn ? "On. Keep Desync Killer open (the tray is fine) while you play. Turn it off when you're done." : "Tested " + host + ". Game mode is off.";
-        ShowGameParts(); ShowGameResult(); RefreshApps();
+        ShowGameParts(); ShowGameResult(); RefreshApps(); RefreshAdvice();
     }
 
     void ShowGameParts()
@@ -3633,7 +3729,9 @@ class MainForm : Form
         gmBtn.Text = gmOn ? "Turn off Game mode" : gmBusy ? "Cancel" : "Turn on Game mode";
         gmBtn.BackColor = gmOn ? BG : RedC; gmBtn.ForeColor = gmOn ? Ink : Color.White; gmBtn.FlatAppearance.BorderColor = gmOn ? Ink : RedC;
         gmTest.Text = gmOn ? "Test again" : "Test only"; gmTest.Enabled = !gmBusy;
-        gmWifiBox.Enabled = gmPauseBox.Enabled = !gmOn && !gmBusy;
+        gmWifiBox.AutoCheck = gmPauseBox.AutoCheck = !gmOn && !gmBusy; // not Enabled = false: Windows would draw the text in black
+        gmWifiBox.ForeColor = gmPauseBox.ForeColor = gmOn || gmBusy ? Grey : Ink;
+        gmFair.Visible = gmOn && wifi.On; gmFair.Enabled = !gmBusy;
         gmWifiLbl.Text = gmOn ? gmWifiText.TrimEnd('.', ' ') + "." : "Both can cause ping spikes. Only matters on Wi-Fi, and it's undone when you turn Game mode off.";
         gmPauseLbl.Text = !gmOn ? "Needs admin permission. Downloads start again when you turn Game mode off or close the app." : PauseText();
     }
@@ -3663,9 +3761,11 @@ class MainForm : Form
                 : a.Ping - b.Ping >= 1 ? "your usual ping went from " + F0(a.Ping) + " to " + F0(b.Ping) + " ms" : "your ping jumps around less (jitter " + F0(a.Jitter) + " to " + F0(b.Jitter) + " ms)";
             return "Your connection got better: " + how + "." + (b.Clean ? " It's steady now." : cause);
         }
+        if (c == 0 && Math.Abs(b.LatePct - a.LatePct) >= 3)
+            return "Not a clear result: late packets went from " + F0(a.LatePct) + "% to " + F0(b.LatePct) + "%, but they came in short bursts, which can be chance. Press Test again" + (on ? ", or run the fair Wi-Fi test." : ".") + cause;
         if (c < 0) return "It got worse, not better. Something else may have started using your internet, or your connection just changed. Press Test again." + cause;
         if (a.Clean && b.Clean) return "No real change, because your connection was already steady. There's nothing left to fix in your connection: any desync is most likely the game, its server or the other player.";
-        return "No real change. What was fixed here isn't what's causing your lag." + cause;
+        return "No real change: about as many late packets as before, so these settings aren't what's causing them." + cause;
     }
 
     void ShowGameResult()
