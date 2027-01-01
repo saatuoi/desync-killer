@@ -24,7 +24,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("5.1.0.0")]
+[assembly: AssemblyVersion("5.2.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -1294,7 +1294,7 @@ class MainForm : Form
     static readonly string[] SKey = { "lat", "jit", "loss", "rate", "off", "drift" };
     static readonly string[] SName = { "Latency", "Jitter", "Packet loss", "Send rate", "Clock offset", "Clock drift" };
     static readonly string[] SUnit = { "ms", "ms", "%", "Hz", "ms", "ms/s" };
-    static readonly int[] SMin = { 0, 0, 0, 5, -2000, 0 };
+    static readonly int[] SMin = { 0, 0, 0, 2, -2000, 0 };
     static readonly int[] SMax = { 250, 500, 30, 120000, 2000, 50 };
     static readonly int[] SScale = { 1, 1, 2, 1, 1, 2 }; // trackbar steps per unit
 
@@ -1347,7 +1347,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "5.1";
+    const string AppVersion = "5.2";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
