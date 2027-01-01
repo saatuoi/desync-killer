@@ -96,7 +96,7 @@ final class PingCore {
     synchronized String report() {
         Stats s = stats();
         SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
-        StringBuilder b = new StringBuilder("Desync Killer for Android 1.0 - ping report\n");
+        StringBuilder b = new StringBuilder("Desync Killer for Android 1.1 - ping report\n");
         b.append("Server:  ").append(host).append("\nStarted: ").append(f.format(new Date(started))).append("\nSaved:   ").append(f.format(new Date()));
         b.append("\n\nStats over the last ").append(s.n).append(" pings\nping ").append(r(s.ping)).append(" ms (worst 5%: ").append(r(s.worst)).append(", max ").append(r(s.max));
         b.append(")\njitter ").append(r(s.jitter)).append(" ms\nloss ").append(String.format(Locale.US, "%.1f", s.loss)).append("%\nlag spikes ").append(s.spikes);
