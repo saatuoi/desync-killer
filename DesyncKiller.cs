@@ -1,5 +1,6 @@
 // Desync Killer - Windows desktop app
-// Simulates network desync between a host and two clients (naive vs fixed)
+// Game mode: real connection tests and fixes for lag caused by your own PC and Wi-Fi.
+// Also simulates network desync between a host and two clients (naive vs fixed)
 // and can ping a real server to load your actual latency, jitter and loss.
 // Build with build.bat (uses the C# compiler that ships with Windows).
 
@@ -19,12 +20,14 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
-[assembly: AssemblyDescription("Network desync simulator and ping tester")]
-[assembly: AssemblyVersion("5.2.0.0")]
+[assembly: AssemblyDescription("Connection tests and fixes for gaming, and a network desync simulator")]
+[assembly: AssemblyVersion("6.0.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -1271,6 +1274,349 @@ class RBCheck
     }
 }
 
+// ---------- Game mode: real measurements and real fixes ----------
+// One connection test: 20 real pings a second to a server, and to your router at the same moments.
+class NetResult
+{
+    public double[] Rtt, Router;          // ms, -1 = lost
+    public double Ping, Jitter, LatePct, LostPct, Wobble, RouterPing;
+    public double[] Blocks;               // wobble of each 3-second stretch: shows how much the result moves around by itself
+    public int Late, LateHome; public bool RouterOk;
+
+    // Late = lost, or more than 10 ms slower than usual: the packets that make a game stutter
+    public static NetResult From(double[] rtt, double[] router, int perBlock)
+    {
+        NetResult r = new NetResult { Rtt = rtt, Router = router };
+        List<double> ok = new List<double>(); foreach (double x in rtt) if (x >= 0) ok.Add(x);
+        if (ok.Count == 0) { r.LostPct = r.LatePct = 100; r.Blocks = new double[0]; return r; }
+        ok.Sort();
+        r.Ping = ok[ok.Count / 2]; double low = ok[ok.Count / 10];
+        double sum = 0, prev = -1; int nj = 0, lost = 0;
+        foreach (double x in rtt)
+        {
+            if (x < 0) { lost++; prev = -1; continue; }
+            if (prev >= 0) { sum += Math.Abs(x - prev); nj++; }
+            prev = x;
+        }
+        r.Jitter = nj > 0 ? sum / nj : 0; r.LostPct = 100.0 * lost / rtt.Length;
+        List<double> rk = new List<double>(); if (router != null) foreach (double x in router) if (x >= 0) rk.Add(x);
+        r.RouterOk = router != null && rk.Count >= router.Length / 2;
+        if (r.RouterOk) { rk.Sort(); r.RouterPing = rk[rk.Count / 2]; }
+        List<double> bl = new List<double>(); double bs = 0, all = 0; int bn = 0;
+        for (int i = 0; i < rtt.Length; i++)
+        {
+            bool late = rtt[i] < 0 || rtt[i] > r.Ping + 10;
+            if (late) { r.Late++; if (r.RouterOk && (router[i] < 0 || router[i] > r.RouterPing + 8)) r.LateHome++; }
+            double w = rtt[i] < 0 ? 100 : Math.Max(0, Math.Min(100, rtt[i] - low));
+            bs += w; all += w; bn++;
+            if (bn == perBlock) { bl.Add(bs / bn); bs = 0; bn = 0; }
+        }
+        r.LatePct = 100.0 * r.Late / rtt.Length; r.Wobble = all / rtt.Length; r.Blocks = bl.ToArray();
+        return r;
+    }
+    public bool Dead { get { return LostPct >= 100; } }
+    public bool Clean { get { return LostPct <= 0 && LatePct < 1 && Jitter < 3; } }
+
+    static double Se2(double[] b)
+    {
+        if (b.Length < 2) return 1e9;
+        double m = 0, v = 0; foreach (double x in b) m += x; m /= b.Length; foreach (double x in b) v += (x - m) * (x - m);
+        return v / (b.Length - 1) / b.Length;
+    }
+    // 1 = really better, -1 = really worse, 0 = no difference bigger than the normal ups and downs
+    public static int Compare(NetResult a, NetResult b)
+    {
+        double d = a.Wobble - b.Wobble, need = Math.Max(1, 2.5 * Math.Sqrt(Se2(a.Blocks) + Se2(b.Blocks)));
+        if (d > need) return 1; if (d < -need) return -1;
+        if (a.Ping - b.Ping >= 3) return 1; if (b.Ping - a.Ping >= 3) return -1;
+        return 0;
+    }
+
+    // what the spikes point to, in plain words
+    public string Cause()
+    {
+        if (Late < 3) return "";
+        if (!RouterOk) return "Your router doesn't answer pings, so I can't tell if the spikes start at home or further out.";
+        return LateHome * 2 >= Late
+            ? "Most spikes hit your router at the same moment, so the problem is at home: Wi-Fi, or something using your internet. A cable is the best fix."
+            : "Your router stayed steady during most spikes, so the problem is past your home: your internet provider, or downloads filling up your connection.";
+    }
+
+    public static NetResult Measure(IPAddress host, IPAddress router, int seconds, Action<int> secondsLeft, Func<bool> cancel)
+    {
+        int n = seconds * 20; double[] a = new double[n], b = router != null ? new double[n] : null;
+        for (int i = 0; i < n; i++) { a[i] = -1; if (b != null) b[i] = -1; }
+        int mt, mc; ThreadPool.GetMinThreads(out mt, out mc); if (mt < 100) ThreadPool.SetMinThreads(100, mc); // unanswered pings must never hold up the others
+        int open = 0; Stopwatch w = Stopwatch.StartNew(); bool routerOn = b != null; object lk = new object(); bool closed = false;
+        Action<IPAddress, double[], int> send = (ip, into, i) =>
+        {
+            Ping p = new Ping(); Interlocked.Increment(ref open);
+            p.PingCompleted += (s, e) =>
+            {
+                lock (lk) if (!closed && e.Error == null && !e.Cancelled && e.Reply != null && e.Reply.Status == IPStatus.Success) into[i] = e.Reply.RoundtripTime;
+                Interlocked.Decrement(ref open); try { p.Dispose(); } catch { }
+            };
+            try { p.SendAsync(ip, 1000, new byte[32], null); } catch { Interlocked.Decrement(ref open); }
+        };
+        for (int i = 0; i < n; i++)
+        {
+            if (cancel()) return null;
+            if (routerOn && i == 40) lock (lk) { routerOn = false; for (int k = 0; k < 20; k++) if (b[k] >= 0) routerOn = true; } // some routers ignore pings: stop asking
+            send(host, a, i); if (routerOn) send(router, b, i);
+            if (i % 20 == 0) secondsLeft(seconds - i / 20);
+            long wait = (i + 1) * 50L - w.ElapsedMilliseconds; if (wait > 0) Thread.Sleep((int)wait);
+        }
+        for (int i = 0; i < 24 && Volatile.Read(ref open) > 0; i++) Thread.Sleep(50);
+        lock (lk) closed = true;
+        return From(a, b, 60);
+    }
+}
+
+// Wi-Fi steady mode: asks the Wi-Fi driver to stop scanning for other networks and saving power while you play.
+// This is Windows' own "media streaming" setting. It's temporary, and turned back to what it was afterwards.
+class WifiSteady
+{
+    [DllImport("wlanapi.dll")] static extern int WlanOpenHandle(int ver, IntPtr res, out int neg, out IntPtr h);
+    [DllImport("wlanapi.dll")] static extern int WlanCloseHandle(IntPtr h, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern int WlanEnumInterfaces(IntPtr h, IntPtr res, out IntPtr list);
+    [DllImport("wlanapi.dll")] static extern int WlanQueryInterface(IntPtr h, ref Guid g, int op, IntPtr res, out int size, out IntPtr data, IntPtr type);
+    [DllImport("wlanapi.dll")] static extern int WlanSetInterface(IntPtr h, ref Guid g, int op, int size, ref int data, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr p);
+    const int ScanOp = 2, StreamOp = 3;
+    class Old { public Guid G; public int Scan, Stream; }
+    IntPtr h = IntPtr.Zero; readonly List<Old> old = new List<Old>();
+
+    static List<Guid> Connected(IntPtr h)
+    {
+        List<Guid> o = new List<Guid>(); IntPtr list;
+        if (WlanEnumInterfaces(h, IntPtr.Zero, out list) != 0) return o;
+        try
+        {
+            int n = Marshal.ReadInt32(list);
+            for (int i = 0; i < n; i++)
+            {
+                int at = 8 + i * 532; byte[] g = new byte[16]; // GUID, 256-character name, state (1 = connected)
+                for (int k = 0; k < 16; k++) g[k] = Marshal.ReadByte(list, at + k);
+                if (Marshal.ReadInt32(list, at + 528) == 1) o.Add(new Guid(g));
+            }
+        }
+        finally { WlanFreeMemory(list); }
+        return o;
+    }
+    int Get(Guid g, int op)
+    {
+        int size; IntPtr d; if (WlanQueryInterface(h, ref g, op, IntPtr.Zero, out size, out d, IntPtr.Zero) != 0) return -1;
+        int v = size >= 4 ? Marshal.ReadInt32(d) : -1; WlanFreeMemory(d); return v < 0 ? -1 : v != 0 ? 1 : 0;
+    }
+    bool Set(Guid g, int op, int v) { return WlanSetInterface(h, ref g, op, 4, ref v, IntPtr.Zero) == 0; }
+
+    public bool On { get { return old.Count > 0; } }
+    public string TurnOn()
+    {
+        if (On) return "On";
+        try
+        {
+            int neg; if (WlanOpenHandle(2, IntPtr.Zero, out neg, out h) != 0) { h = IntPtr.Zero; return "No Wi-Fi on this PC, so there's nothing to change"; }
+            List<Guid> gs = Connected(h);
+            if (gs.Count == 0) { Close(); return "Not on Wi-Fi, so there's nothing to change. A cable is the best setup"; }
+            int okN = 0;
+            foreach (Guid g in gs)
+            {
+                Old o = new Old { G = g, Scan = Get(g, ScanOp), Stream = Get(g, StreamOp) };
+                bool a = Set(g, StreamOp, 1), b = Set(g, ScanOp, 0);
+                if (a || b) old.Add(o);
+                if ((a && Get(g, StreamOp) == 1) || (b && Get(g, ScanOp) == 0)) okN++; // ask Windows again: did it really change?
+            }
+            if (old.Count == 0) { Close(); return "Your Wi-Fi driver doesn't support this"; }
+            return okN > 0 ? "On: scanning and power saving stopped (checked with Windows)" : "Asked for, but Windows didn't confirm the change";
+        }
+        catch (DllNotFoundException) { return "No Wi-Fi on this PC, so there's nothing to change"; }
+        catch (Exception ex) { return "Couldn't change it: " + ex.Message; }
+    }
+    public void TurnOff()
+    {
+        try { foreach (Old o in old) { Set(o.G, StreamOp, o.Stream == 1 ? 1 : 0); Set(o.G, ScanOp, o.Scan == 0 ? 0 : 1); } } catch { }
+        old.Clear(); Close();
+    }
+    void Close() { try { if (h != IntPtr.Zero) WlanCloseHandle(h, IntPtr.Zero); } catch { } h = IntPtr.Zero; }
+    // after a crash: put Wi-Fi back to the Windows defaults
+    public static void Repair()
+    {
+        WifiSteady w = new WifiSteady();
+        try
+        {
+            int neg; if (WlanOpenHandle(2, IntPtr.Zero, out neg, out w.h) != 0) { w.h = IntPtr.Zero; return; }
+            foreach (Guid g in Connected(w.h)) { w.Set(g, StreamOp, 0); w.Set(g, ScanOp, 1); }
+        }
+        catch { }
+        finally { w.Close(); }
+    }
+}
+
+// Pauses the two Windows services that download updates and Store apps. Nothing is disabled: a small helper with admin permission
+// keeps them stopped while Game mode is on, and starts them again when it's turned off, the app closes or crashes, or after 6 hours.
+static class DownloadPause
+{
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr OpenSCManager(string m, string db, int access);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr OpenService(IntPtr scm, string name, int access);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool QueryServiceStatus(IntPtr s, int[] status);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool ControlService(IntPtr s, int code, int[] status);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool StartService(IntPtr s, int n, IntPtr args);
+    [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr s);
+    public static readonly string[] Names = { "DoSvc", "BITS" }; // Delivery Optimization, Background Intelligent Transfer
+
+    // op: 0 = just look, 1 = stop, 2 = start. Gives back the state: 1 stopped, 4 running, 0 unknown
+    static int Svc(string name, int op)
+    {
+        IntPtr m = OpenSCManager(null, null, 1); if (m == IntPtr.Zero) return 0;
+        IntPtr s = OpenService(m, name, 4 | (op == 1 ? 0x20 : 0) | (op == 2 ? 0x10 : 0));
+        try
+        {
+            if (s == IntPtr.Zero) return 0;
+            int[] st = new int[7];
+            if (op == 1) ControlService(s, 1, st);
+            if (op == 2) StartService(s, 0, IntPtr.Zero);
+            return QueryServiceStatus(s, st) ? st[1] : 0;
+        }
+        finally { if (s != IntPtr.Zero) CloseServiceHandle(s); CloseServiceHandle(m); }
+    }
+    public static bool AllStopped() { try { foreach (string n in Names) if (Svc(n, 0) != 1) return false; return true; } catch { return false; } }
+
+    static EventWaitHandle off; static Process helper;
+    public static bool HelperAlive { get { try { return helper != null && !helper.HasExited; } catch { return false; } } }
+    static string EventName(int pid) { return @"Local\DesyncKillerGameMode_" + pid.ToString(CultureInfo.InvariantCulture); }
+
+    public static string TurnOn()
+    {
+        if (HelperAlive) return null;
+        int pid = Process.GetCurrentProcess().Id; bool made;
+        EventWaitHandleSecurity sec = new EventWaitHandleSecurity();
+        sec.AddAccessRule(new EventWaitHandleAccessRule(WindowsIdentity.GetCurrent().User, EventWaitHandleRights.FullControl, AccessControlType.Allow));
+        sec.AddAccessRule(new EventWaitHandleAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), EventWaitHandleRights.Synchronize, AccessControlType.Allow));
+        off = new EventWaitHandle(false, EventResetMode.ManualReset, EventName(pid), out made, sec); off.Reset();
+        try { helper = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--gm-helper=" + pid.ToString(CultureInfo.InvariantCulture)) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden }); }
+        catch (System.ComponentModel.Win32Exception ex) { Drop(); return ex.NativeErrorCode == 1223 ? "Not paused: you declined the admin request" : "Couldn't pause: " + ex.Message; }
+        return null;
+    }
+    static void Drop() { if (off != null) { off.Close(); off = null; } }
+    public static void TurnOff() { try { if (off != null) off.Set(); } catch { } Drop(); helper = null; }
+
+    // the helper: the same app started with admin permission, with no window
+    public static void RunHelper(string arg)
+    {
+        int pid; if (!int.TryParse(arg, NumberStyles.None, CultureInfo.InvariantCulture, out pid)) return;
+        List<string> stopped = new List<string>();
+        try
+        {
+            using (Process app = Process.GetProcessById(pid))
+            using (EventWaitHandle ev = EventWaitHandle.OpenExisting(EventName(pid), EventWaitHandleRights.Synchronize))
+            {
+                Stopwatch w = Stopwatch.StartNew();
+                do
+                {
+                    foreach (string n in Names) if (Svc(n, 0) == 4) { Svc(n, 1); if (!stopped.Contains(n)) stopped.Add(n); }
+                } while (!ev.WaitOne(3000) && !app.HasExited && w.Elapsed.TotalHours < 6);
+            }
+        }
+        catch { }
+        finally
+        {
+            foreach (string n in stopped)
+                for (int i = 0; i < 20; i++) { try { if (Svc(n, 2) == 4) break; } catch { } Thread.Sleep(500); }
+        }
+    }
+}
+
+// Which of your apps have open internet connections
+class NetApp { public string Key, Name, Note; public int Conns; public bool Game; public List<int> Pids = new List<int>(); }
+static class NetApps
+{
+    [DllImport("iphlpapi.dll")] static extern int GetExtendedTcpTable(IntPtr t, ref int size, bool order, int family, int cls, int res);
+    static readonly string[] Hide = { "explorer", "svchost", "system", "idle", "dwm", "csrss", "winlogon", "sihost", "taskhostw", "runtimebroker", "searchhost", "searchapp", "startmenuexperiencehost",
+        "shellexperiencehost", "textinputhost", "systemsettings", "securityhealthsystray", "ctfmon", "backgroundtaskhost", "applicationframehost", "lockapp", "smartscreen", "widgets", "widgetservice" };
+    static readonly string[] Games = { "robloxplayer", "roblox", "fortnite", "easyanticheat", "beservice", "beclient", "vgc", "vgtray", "valorant", "cs2", "pioneer", "arcraiders", "tslgame" };
+    static readonly string[,] Notes = {
+        { "steam", "Downloads game updates. Keep it open if your game started from it" }, { "epicgameslauncher", "Downloads game updates. Keep it open if your game started from it" }, { "battle.net", "Downloads game updates. Keep it open if your game started from it" },
+        { "onedrive", "Syncs files, which can fill your upload" }, { "dropbox", "Syncs files, which can fill your upload" }, { "googledrivefs", "Syncs files, which can fill your upload" },
+        { "qbittorrent", "Downloads and uploads: close this one first" }, { "utorrent", "Downloads and uploads: close this one first" }, { "bittorrent", "Downloads and uploads: close this one first" },
+        { "obs64", "Uses a lot of upload if you're streaming" }, { "chrome", "Videos and downloads use the most" }, { "msedge", "Videos and downloads use the most" }, { "firefox", "Videos and downloads use the most" }, { "opera", "Videos and downloads use the most" }, { "brave", "Videos and downloads use the most" },
+        { "discord", "Voice uses very little. Screen sharing uses a lot" }, { "spotify", "Uses very little" } };
+
+    static bool Loopback(IntPtr t, int at, bool v6)
+    {
+        if (!v6) { byte b = Marshal.ReadByte(t, at); return b == 127 || b == 0; }
+        bool zero = true; for (int i = 0; i < 10; i++) if (Marshal.ReadByte(t, at + i) != 0) zero = false;
+        if (!zero) return false;
+        if (Marshal.ReadByte(t, at + 10) == 255) return Marshal.ReadByte(t, at + 12) == 127; // an IPv4 address written as IPv6
+        for (int i = 10; i < 15; i++) if (Marshal.ReadByte(t, at + i) != 0) return false;
+        return Marshal.ReadByte(t, at + 15) <= 1; // ::1 and ::
+    }
+    public static Dictionary<int, int> Connections() // process id -> open connections to other machines
+    {
+        Dictionary<int, int> o = new Dictionary<int, int>();
+        for (int f = 0; f < 2; f++)
+        {
+            bool v6 = f == 1; int row = v6 ? 56 : 24, size = 0, rc = 122; IntPtr t = IntPtr.Zero;
+            try
+            {
+                for (int tries = 0; tries < 5 && rc == 122; tries++) // the list can grow between asking its size and reading it
+                {
+                    if (t != IntPtr.Zero) { Marshal.FreeHGlobal(t); t = IntPtr.Zero; }
+                    if (size > 0) { size += 1024; t = Marshal.AllocHGlobal(size); }
+                    rc = GetExtendedTcpTable(t, ref size, false, v6 ? 23 : 2, 5, 0);
+                }
+                if (rc != 0 || t == IntPtr.Zero) continue;
+                int n = Marshal.ReadInt32(t);
+                for (int i = 0; i < n; i++)
+                {
+                    int at = 4 + i * row;
+                    if (Marshal.ReadInt32(t, at + (v6 ? 48 : 0)) != 5 || Loopback(t, at + (v6 ? 24 : 12), v6)) continue; // 5 = connected
+                    int pid = Marshal.ReadInt32(t, at + (v6 ? 52 : 20)), c; o.TryGetValue(pid, out c); o[pid] = c + 1;
+                }
+            }
+            finally { if (t != IntPtr.Zero) Marshal.FreeHGlobal(t); }
+        }
+        return o;
+    }
+    public static List<NetApp> List() { return Group(Connections()); }
+    public static List<NetApp> Group(Dictionary<int, int> conns)
+    {
+        Dictionary<string, NetApp> by = new Dictionary<string, NetApp>(); Process me = Process.GetCurrentProcess();
+        foreach (KeyValuePair<int, int> kv in conns)
+        {
+            try
+            {
+                using (Process p = Process.GetProcessById(kv.Key))
+                {
+                    if (p.Id == me.Id || p.SessionId != me.SessionId) continue; // only apps you started, never Windows services
+                    string key = p.ProcessName.ToLowerInvariant(); if (Array.IndexOf(Hide, key) >= 0) continue;
+                    NetApp a;
+                    if (!by.TryGetValue(key, out a))
+                    {
+                        string nm = p.ProcessName; try { string d = p.MainModule.FileVersionInfo.FileDescription; if (!string.IsNullOrEmpty(d) && d.Trim().Length > 1) nm = d.Trim(); } catch { }
+                        if (nm.Length > 34) nm = nm.Substring(0, 33) + "\u2026";
+                        by[key] = a = new NetApp { Key = key, Name = nm, Note = "" };
+                        foreach (string g in Games) if (key.StartsWith(g)) a.Game = true;
+                        for (int i = 0; i < Notes.GetLength(0); i++) if (key.StartsWith(Notes[i, 0])) a.Note = Notes[i, 1];
+                        if (a.Game) a.Note = "Your game or its anti-cheat: leave it open";
+                    }
+                    a.Conns += kv.Value; a.Pids.Add(p.Id);
+                }
+            }
+            catch { } // it closed in the meantime, or Windows won't let us look at it
+        }
+        List<NetApp> o = new List<NetApp>(by.Values);
+        o.Sort((x, y) => { int d = (y.Note != "" && !y.Game ? 1 : 0) - (x.Note != "" && !x.Game ? 1 : 0); return d != 0 ? d : y.Conns.CompareTo(x.Conns); });
+        return o;
+    }
+    public static List<Process> Procs(string key)
+    {
+        List<Process> o = new List<Process>(); int ses = Process.GetCurrentProcess().SessionId;
+        foreach (Process p in Process.GetProcesses()) { bool keep = false; try { keep = p.ProcessName.ToLowerInvariant() == key && p.SessionId == ses; } catch { } if (keep) o.Add(p); else p.Dispose(); }
+        return o;
+    }
+}
+
 class DBPanel : Panel
 {
     public DBPanel() { DoubleBuffered = true; ResizeRedraw = true; }
@@ -1331,7 +1677,7 @@ class MainForm : Form
     int mode;
     MvS mvs;
     readonly RBCheck rb = new RBCheck();
-    Control view0, view1, view2, view3, viewSet, viewWave, viewDns;
+    Control view0, view1, view2, view3, viewSet, viewWave, viewDns, viewGame;
     TrackBar momBar, bounceBar;
     Label jumboInfo, compareInfo; Button compareBtn;
     ComboBox moveCombo; bool refreshingMoves; const string SavedPrefix = "Saved wave: ";
@@ -1347,7 +1693,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "5.2";
+    const string AppVersion = "6.0";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -1390,8 +1736,8 @@ class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         Panel host = new Panel { Dock = DockStyle.Fill };
-        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3(); viewSet = BuildViewSettings(); viewWave = BuildViewWave(); viewDns = BuildViewDns();
-        views = new Control[] { view0, view1, view2, viewSet, view3, viewWave, viewDns };
+        view0 = BuildView0(); view1 = BuildView1(); view2 = BuildView2(); view3 = BuildView3(); viewSet = BuildViewSettings(); viewWave = BuildViewWave(); viewDns = BuildViewDns(); viewGame = BuildViewGame();
+        views = new Control[] { view0, view1, view2, viewSet, view3, viewWave, viewDns, viewGame };
         foreach (Control c in views) host.Controls.Add(c);
         root.Controls.Add(host, 0, 0);
 
@@ -1401,33 +1747,39 @@ class MainForm : Form
         BuildSide(side);
         RefreshWaveList(); // now that the Movement list exists, add the saved waves to it
 
-        Panel header = new Panel { Dock = DockStyle.Top, Height = Px(92), Padding = new Padding(Px(16), Px(10), Px(16), 0) };
+        Panel header = new Panel { Dock = DockStyle.Top, Height = Px(134), Padding = new Padding(Px(16), Px(10), Px(16), 0) };
         header.Paint += (s, e) => { using (SolidBrush b = new SolidBrush(RedC)) e.Graphics.FillRectangle(b, 0, 0, header.Width, Px(4)); };
         Label title = new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true, Location = new Point(Px(14), Px(12)) };
-        FlowLayoutPanel tabs = new FlowLayoutPanel { AutoSize = true, Location = new Point(Px(18), Px(56)), WrapContents = false };
-        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "Settings", "About", "Wave creator", "DNS changer" };
-        int[] order = { 0, 1, 2, 5, 6, 3, 4 }; // tab order on screen
-        modeBtns = new Button[7];
-        foreach (int i in order)
+        string[] tn = { "Desync sim", "Me vs Server", "Rubber-band check", "Settings", "About", "Wave creator", "DNS changer", "Game mode" };
+        int[][] order = { new[] { GM, 2, 6, 3, 4 }, new[] { 0, 1, 5 } }; // two rows: what's real, and what's only a simulation
+        modeBtns = new Button[8];
+        header.Controls.Add(title);
+        for (int r = 0; r < 2; r++)
         {
-            int idx = i;
-            Button b = Btn(tn[i]);
-            b.FlatAppearance.BorderSize = 1;
-            b.MinimumSize = new Size(0, Px(30));
-            b.Click += (s, e) => SetMode(idx);
-            modeBtns[i] = b; tabs.Controls.Add(b);
+            FlowLayoutPanel tabs = new FlowLayoutPanel { Size = new Size(Px(10), Px(34)), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Location = new Point(Px(18), Px(56 + r * 40)), WrapContents = false };
+            tabs.Controls.Add(new Label { Text = r == 0 ? "Real" : "Simulation only", ForeColor = Grey, AutoSize = false, Width = Px(108), Height = Px(30), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0) });
+            foreach (int i in order[r])
+            {
+                int idx = i;
+                Button b = Btn(tn[i]);
+                b.FlatAppearance.BorderSize = 1;
+                b.MinimumSize = new Size(0, Px(30));
+                b.Click += (s, e) => SetMode(idx);
+                modeBtns[i] = b; tabs.Controls.Add(b);
+            }
+            header.Controls.Add(tabs);
         }
-        header.Controls.Add(title); header.Controls.Add(tabs);
 
         Controls.Add(root);
         Controls.Add(header);
 
         SyncUI();
-        SetMode(Math.Max(0, Math.Min(6, Program.StartMode)));
+        SetMode(Math.Max(0, Math.Min(7, Program.StartMode)));
         timer.Interval = 15;
         timer.Tick += Tick;
         timer.Start();
         CreateTray();
+        if (gmRepair) { gmRepair = false; WifiSteady.Repair(); SaveSettings(); } // it closed unexpectedly last time: put Wi-Fi back
         simThread = new Thread(SimLoop) { IsBackground = true, Name = "Desync Killer simulation" };
         simThread.Start();
         if (Program.Background && setBgMonitor) StartRB(rbHost.Text.Trim(), 4);
@@ -1439,7 +1791,7 @@ class MainForm : Form
         v.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         v.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
         v.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
-        v.Controls.Add(new Label { Text = "Grey ring = true position (host).  Red = naive client.  White = fixed client.  All traffic here is simulated.", ForeColor = Grey, AutoSize = true }, 0, 0);
+        v.Controls.Add(new Label { Text = "Simulation only: this doesn't change your games or ping.  Grey = host.  Red = naive.  White = fixed.", ForeColor = Grey, AutoSize = true }, 0, 0);
         track = new DBPanel { Dock = DockStyle.Fill, BackColor = BG };
         track.Paint += PaintTrack;
         v.Controls.Add(track, 0, 1);
@@ -1471,7 +1823,7 @@ class MainForm : Form
         statsRow.Controls.Add(MakeStat("You vs server, avg gap", Ink, out mvGap, out mvDrop), 2, 0);
         d1.Text = "jumps bigger than 75 ms"; d2.Text = "in the last minute";
         mvHead = new Label { Dock = DockStyle.Top, AutoSize = false, Height = Px(64), Font = new Font("Segoe UI", 13f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft,
-            Text = "Red = what you see.  Pink = where the server has you.  Watch what happens when you dodge." };
+            Text = "Red = what you see.  Pink = where the server has you.  Simulation only: it doesn't change your games." };
         v.Controls.Add(arena); v.Controls.Add(statsRow); v.Controls.Add(mvHead);
         return v;
     }
@@ -1495,7 +1847,7 @@ class MainForm : Form
         int W = Px(620);
         v.Controls.Add(new Label { Text = "Desync Killer", Font = new Font("Segoe UI", 30f, FontStyle.Bold), AutoSize = true });
         v.Controls.Add(new Label { Text = "Version " + AppVersion + "   |   made by saatuoi", ForeColor = Grey, AutoSize = true, Margin = new Padding(Px(4), 0, 0, Px(14)) });
-        v.Controls.Add(new Label { Text = "Not a cheat: Desync Killer never touches your games. It doesn't change game traffic, fake your position or add lag. The simulator only runs inside this app.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(Px(560), 0), Margin = new Padding(Px(4), 0, 0, Px(14)) });
+        v.Controls.Add(new Label { Text = "Not a cheat: Desync Killer never touches your games. It doesn't change game traffic, fake your position or add lag. The simulator only runs inside this app. Game mode only changes Windows settings, and undoes them when you turn it off.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(Px(560), 0), Margin = new Padding(Px(4), 0, 0, Px(14)) });
         v.Controls.Add(new Label { Text = "A tool for seeing how network desync and rubber-banding happen, and for checking whether your own connection is the cause. Free and open source.", AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 11f), Margin = new Padding(Px(4), 0, 0, Px(6)) });
         v.Controls.Add(new Label { Text = "Follow my work", Font = new Font("Segoe UI", 15f, FontStyle.Bold), AutoSize = true, Margin = new Padding(Px(2), Px(22), 0, Px(10)) });
         for (int i = 0; i < Links.GetLength(0); i++)
@@ -1892,6 +2244,7 @@ class MainForm : Form
         gNet.Visible = m < 2; gActs.Visible = m < 2;
         gFix0.Visible = m == 0; gTest0.Visible = m == 0;
         gFix1.Visible = m == 1; gRB.Visible = m == 2;
+        if (m == GM) { gmRx = -1; RefreshApps(); }
         for (int i = 0; i < modeBtns.Length; i++)
         {
             modeBtns[i].BackColor = i == m ? Ink : BG;
@@ -2005,6 +2358,9 @@ class MainForm : Form
                 if (k == "closetotray") { setCloseToTray = on; continue; }
                 if (k == "notify") { setNotify = on; continue; }
                 if (k == "log") { setLog = on; continue; }
+                if (k == "gmwifi") { gmWantWifi = on; continue; }
+                if (k == "gmpause") { gmWantPause = on; continue; }
+                if (k == "gmon") { gmRepair = on; continue; }
                 if (k == "predmode" && int.TryParse(v, out iv)) { sim.PredMode = iv == 4 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(3, iv)); continue; } // older versions
                 if (k == "pred" && int.TryParse(v, out iv)) { sim.PredMode = iv == 5 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(4, iv)); continue; } // version 1.7
                 if (k == "pred3" && int.TryParse(v, out iv)) { sim.PredMode = iv == 6 ? Sim.ADAPTIVE : Math.Max(0, Math.Min(5, iv)); continue; } // version 3.1 and earlier
@@ -2057,6 +2413,9 @@ class MainForm : Form
             lines.Add("closetotray=" + (setCloseToTray ? "1" : "0"));
             lines.Add("notify=" + (setNotify ? "1" : "0"));
             lines.Add("log=" + (setLog ? "1" : "0"));
+            lines.Add("gmwifi=" + (gmWantWifi ? "1" : "0"));
+            lines.Add("gmpause=" + (gmWantPause ? "1" : "0"));
+            lines.Add("gmon=" + (gmRepair ? "1" : "0"));
             lines.Add("pred8=" + sim.PredMode);
             lines.Add("move=" + sim.Move);
             lines.Add("segspeed=" + sim.SegSpeed);
@@ -2309,6 +2668,10 @@ class MainForm : Form
         else if (mode == 2)
         {
             if (++statTick % 16 == 0) { rbGraph.Invalidate(); UpdateRBStats(); }
+        }
+        else if (mode == GM)
+        {
+            if (++statTick % 64 == 0) { UpdateSpeed(); if (gmOn) { string t = PauseText(); if (gmPauseLbl.Text != t) gmPauseLbl.Text = t; } }
         }
     }
 
@@ -2834,6 +3197,7 @@ class MainForm : Form
             return;
         }
         rb.Running = false; stopSim = true;
+        if (gmOn || gmBusy) { try { GameOff(); } catch { } } // always put everything back
         if (tray != null) { tray.Visible = false; tray.Dispose(); }
         base.OnFormClosing(e);
     }
@@ -2845,10 +3209,12 @@ class MainForm : Form
         trayMenu.Items.Add("Open Desync Killer", null, (s, e) => ShowFromTray());
         trayRbItem = new ToolStripMenuItem("Start connection check", null, (s, e) => { if (rb.Running) ToggleRB(); else StartRB(rbHost.Text.Trim(), 4); });
         trayMenu.Items.Add(trayRbItem);
+        ToolStripMenuItem trayGm = new ToolStripMenuItem("Turn on Game mode", null, (s, e) => ToggleGame());
+        trayMenu.Items.Add(trayGm);
         trayMenu.Items.Add("Open saved logs", null, (s, e) => OpenDataDir());
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("Exit", null, (s, e) => { reallyExit = true; Close(); });
-        trayMenu.Opening += (s, e) => { trayRbItem.Text = rb.Running ? "Stop connection check" : "Start connection check (until stopped)"; };
+        trayMenu.Opening += (s, e) => { trayRbItem.Text = rb.Running ? "Stop connection check" : "Start connection check (until stopped)"; trayGm.Text = gmOn ? "Turn off Game mode" : gmBusy ? "Cancel Game mode" : "Turn on Game mode"; };
         tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "Desync Killer", ContextMenuStrip = trayMenu, Visible = true };
         tray.DoubleClick += (s, e) => ShowFromTray();
     }
@@ -3120,6 +3486,288 @@ class MainForm : Form
         v.Controls.Add(new Label { Text = "Windows asks for admin permission each time you apply, because DNS is a system setting. Only one server is set, with no backup: if it ever stops answering, websites and games won't connect until you switch, so pick Automatic to undo.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(2), Px(14), 0, 0) });
         RefreshDnsNow();
         return v;
+    }
+
+    // ---------- Game mode tab ----------
+    const int GM = 7;
+    readonly WifiSteady wifi = new WifiSteady();
+    bool gmOn, gmWantWifi = true, gmWantPause = true, gmRepair; volatile bool gmBusy, gmCancel; int gmRun;
+    NetResult gmBefore, gmNow; string gmWifiText = "", gmPauseErr;
+    Button gmBtn, gmTest; Label gmState, gmVerdict, gmWifiLbl, gmPauseLbl, gmSpeed, gmAppInfo; CheckBox gmWifiBox, gmPauseBox;
+    DBPanel gmChart; Label[,] gmCells; TableLayoutPanel gmApps;
+    long gmRx = -1, gmTx; double gmSpeedAt; volatile bool gmSpeedBusy;
+
+    static string F0(double v) { return v.ToString(v < 10 ? "0.0" : "0", CultureInfo.InvariantCulture); }
+
+    Control BuildViewGame()
+    {
+        FlowLayoutPanel v = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(Px(4), Px(8), 0, Px(16)) };
+        v.HandleCreated += (s, e) => { try { SetWindowTheme(v.Handle, "DarkMode_Explorer", null); } catch { } };
+        int W = Px(800);
+        v.Controls.Add(new Label { Text = "Game mode", Font = new Font("Segoe UI", 24f, FontStyle.Bold), AutoSize = true });
+        v.Controls.Add(new Label { Text = "Fixes the lag your own PC and Wi-Fi cause, and tests your real connection before and after to show if it helped. It can't fix the game's server or other players' lag.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(2), Px(2), 0, Px(10)) });
+
+        FlowLayoutPanel row = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0) };
+        gmBtn = Btn("Turn on Game mode"); gmBtn.Font = new Font("Segoe UI", 12f, FontStyle.Bold); gmBtn.Padding = new Padding(Px(10), Px(4), Px(10), Px(4)); gmBtn.Click += (s, e) => ToggleGame();
+        gmTest = Btn("Test only"); gmTest.FlatAppearance.BorderSize = 1; gmTest.Padding = new Padding(Px(8), Px(5), Px(8), Px(5)); gmTest.Click += (s, e) => { if (!gmBusy) RunGame(false); };
+        row.Controls.Add(gmBtn); row.Controls.Add(gmTest); v.Controls.Add(row);
+        gmState = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 10.5f), Margin = new Padding(Px(2), Px(4), 0, Px(6)), Text = "Off. Takes about 35 seconds to turn on, because it tests your connection twice." };
+        v.Controls.Add(gmState);
+
+        gmWifiBox = new CheckBox { Text = "Steady Wi-Fi: stop scanning and power saving", AutoSize = true, Checked = gmWantWifi, Cursor = Cursors.Hand, Margin = new Padding(Px(4), Px(4), 0, 0) };
+        gmWifiLbl = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(24), 0), Margin = new Padding(Px(22), 0, 0, Px(4)) };
+        gmPauseBox = new CheckBox { Text = "Pause Windows Update and Store downloads", AutoSize = true, Checked = gmWantPause, Cursor = Cursors.Hand, Margin = new Padding(Px(4), Px(4), 0, 0) };
+        gmPauseLbl = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W - Px(24), 0), Margin = new Padding(Px(22), 0, 0, Px(4)) };
+        gmWifiBox.CheckedChanged += (s, e) => { gmWantWifi = gmWifiBox.Checked; SaveSettings(); };
+        gmPauseBox.CheckedChanged += (s, e) => { gmWantPause = gmPauseBox.Checked; SaveSettings(); };
+        v.Controls.Add(gmWifiBox); v.Controls.Add(gmWifiLbl); v.Controls.Add(gmPauseBox); v.Controls.Add(gmPauseLbl);
+
+        v.Controls.Add(new Label { Text = "Did it help?", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(14), 0, Px(4)) });
+        gmVerdict = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 11f, FontStyle.Bold), Margin = new Padding(Px(2), 0, 0, Px(8)), Text = "No test yet." };
+        v.Controls.Add(gmVerdict);
+        TableLayoutPanel tb = new TableLayoutPanel { ColumnCount = 3, RowCount = 6, Width = W, Height = Px(28) * 6, Margin = new Padding(0) };
+        tb.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56)); tb.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22)); tb.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22));
+        string[] rn = { "", "Usual ping", "Jitter (change from packet to packet)", "Late packets (over 10 ms slower, or lost)", "Lost packets", "Ping to your own router" };
+        gmCells = new Label[6, 2];
+        for (int r = 0; r < 6; r++)
+        {
+            tb.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(28)));
+            tb.Controls.Add(new Label { Text = rn[r], ForeColor = Grey, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0) }, 0, r);
+            for (int c = 0; c < 2; c++) { gmCells[r, c] = new Label { Text = r == 0 ? (c == 0 ? "Before" : "Now") : "-", ForeColor = r == 0 ? Grey : Ink, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight, Margin = new Padding(0) }; tb.Controls.Add(gmCells[r, c], c + 1, r); }
+        }
+        v.Controls.Add(tb);
+        gmChart = new DBPanel { Width = W, Height = Px(130), BackColor = BG, Margin = new Padding(0, Px(8), 0, 0) };
+        gmChart.Paint += PaintGame; v.Controls.Add(gmChart);
+
+        v.Controls.Add(new Label { Text = "Apps using the internet", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(18), 0, Px(2)) });
+        gmSpeed = new Label { AutoSize = true, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Margin = new Padding(Px(2), 0, 0, Px(2)), Text = "Your whole PC right now: measuring..." };
+        v.Controls.Add(gmSpeed);
+        v.Controls.Add(new Label { Text = "If that's more than a few Mbps before you play, something is downloading or uploading. Close it here, then press Test again. To see the speed of each app, open Task Manager and sort by Network.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(2), 0, 0, Px(6)) });
+        gmApps = new TableLayoutPanel { ColumnCount = 3, AutoSize = true, Width = W, Margin = new Padding(0) };
+        gmApps.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(250))); gmApps.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(450))); gmApps.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(90)));
+        v.Controls.Add(gmApps);
+        gmAppInfo = new Label { ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(2), Px(4), 0, Px(4)) };
+        v.Controls.Add(gmAppInfo);
+        Button rf = Btn("Refresh list"); rf.FlatAppearance.BorderSize = 1; rf.Click += (s, e) => RefreshApps(); v.Controls.Add(rf);
+        ShowGameParts();
+        return v;
+    }
+
+    void Ui(Action a) { try { if (IsHandleCreated) BeginInvoke(a); } catch { } }
+
+    void ToggleGame()
+    {
+        if (gmOn || gmBusy) { GameOff(); return; }
+        RunGame(true);
+    }
+
+    void GameOff()
+    {
+        bool was = gmOn; gmCancel = true; gmRun++; gmBusy = false; gmOn = false;
+        wifi.TurnOff(); DownloadPause.TurnOff(); gmRepair = false; gmWifiText = ""; gmPauseErr = null; SaveSettings();
+        gmState.ForeColor = Ink; gmState.Text = was ? "Off. Your Wi-Fi settings are back to how they were, and downloads can run again." : "Cancelled. Nothing was changed.";
+        ShowGameParts(); ShowGameResult();
+    }
+
+    static IPAddress RouterAddress()
+    {
+        foreach (NetworkInterface ni in ActiveAdapters())
+            foreach (GatewayIPAddressInformation g in ni.GetIPProperties().GatewayAddresses)
+                if (g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)) return g.Address;
+        return null;
+    }
+
+    // turnOn: test, change the settings, test again. Otherwise just test, and compare if there's something to compare with
+    void RunGame(bool turnOn)
+    {
+        int run = ++gmRun; gmBusy = true; gmCancel = false;
+        bool first = turnOn || !gmOn; if (first) { gmBefore = gmNow = null; }
+        string host = rbHost != null && rbHost.Text.Trim().Length > 0 ? rbHost.Text.Trim() : "1.1.1.1";
+        bool wantWifi = gmWantWifi, wantPause = gmWantPause;
+        gmState.ForeColor = Ink; ShowGameParts(); ShowGameResult();
+        Func<bool> stop = () => gmCancel || run != gmRun;
+        Action<string> say = t => Ui(() => { if (!stop()) gmState.Text = t; });
+        Thread th = new Thread(() =>
+        {
+            try
+            {
+                IPAddress ip; if (!IPAddress.TryParse(host, out ip)) ip = Dns.GetHostAddresses(host)[0];
+                IPAddress router = RouterAddress();
+                string what = turnOn ? "Step 1 of 3: testing your connection as it is now" : "Testing your connection";
+                NetResult a = NetResult.Measure(ip, router, 15, s => say(what + "...  " + s + " s left"), stop);
+                if (stop() || a == null) return;
+                if (!turnOn) { Ui(() => { if (stop()) return; if (gmOn && gmBefore != null) gmNow = a; else gmBefore = a; GameDone(host); }); return; }
+                Ui(() => { if (stop()) return; gmBefore = a; ShowGameResult(); });
+                say("Step 2 of 3: changing the settings." + (wantPause ? " Windows will ask for admin permission to pause downloads." : ""));
+                Ui(() => // on the window's thread, so turning it off at the same moment can't get mixed up
+                {
+                    if (stop()) return;
+                    gmOn = true; gmRepair = true; SaveSettings();
+                    gmWifiText = wantWifi ? wifi.TurnOn() : "Left alone";
+                    gmPauseErr = wantPause ? TryPause() : "Left alone";
+                    ShowGameParts();
+                    Thread t2 = new Thread(() =>
+                    {
+                        for (int i = 0; i < 40 && !stop(); i++) Thread.Sleep(100); // give the changes a moment to work
+                        NetResult b = stop() ? null : NetResult.Measure(ip, router, 15, s => say("Step 3 of 3: testing again...  " + s + " s left"), stop);
+                        if (b != null) Ui(() => { if (stop()) return; gmNow = b; GameDone(host); });
+                    });
+                    t2.IsBackground = true; t2.Start();
+                });
+            }
+            catch (Exception ex) { string m = ex.Message; Ui(() => { if (stop()) return; gmBusy = false; gmState.ForeColor = RedC; gmState.Text = "Couldn't test " + host + ": " + m; ShowGameParts(); }); }
+        });
+        th.IsBackground = true; th.Start();
+    }
+    static string TryPause() { try { return DownloadPause.TurnOn(); } catch (Exception ex) { return "Couldn't pause: " + ex.Message; } }
+
+    void GameDone(string host)
+    {
+        gmBusy = false; gmState.ForeColor = Ink;
+        gmState.Text = gmOn ? "On. Keep Desync Killer open (the tray is fine) while you play. Turn it off when you're done." : "Tested " + host + ". Game mode is off.";
+        ShowGameParts(); ShowGameResult(); RefreshApps();
+    }
+
+    void ShowGameParts()
+    {
+        gmBtn.Text = gmOn ? "Turn off Game mode" : gmBusy ? "Cancel" : "Turn on Game mode";
+        gmBtn.BackColor = gmOn ? BG : RedC; gmBtn.ForeColor = gmOn ? Ink : Color.White; gmBtn.FlatAppearance.BorderColor = gmOn ? Ink : RedC;
+        gmTest.Text = gmOn ? "Test again" : "Test only"; gmTest.Enabled = !gmBusy;
+        gmWifiBox.Enabled = gmPauseBox.Enabled = !gmOn && !gmBusy;
+        gmWifiLbl.Text = gmOn ? gmWifiText.TrimEnd('.', ' ') + "." : "Both can cause ping spikes. Only matters on Wi-Fi, and it's undone when you turn Game mode off.";
+        gmPauseLbl.Text = !gmOn ? "Needs admin permission. Downloads start again when you turn Game mode off or close the app." : PauseText();
+    }
+    string PauseText()
+    {
+        if (gmPauseErr != null) return gmPauseErr.TrimEnd('.', ' ') + ".";
+        if (!DownloadPause.HelperAlive) return "Not paused: the helper isn't running.";
+        return DownloadPause.AllStopped() ? "Paused (checked with Windows)." : "Pausing... If this doesn't change, Windows isn't allowing it right now.";
+    }
+
+    // the honest answer: helped, made no difference, or got worse
+    static string GameVerdict(NetResult a, NetResult b, bool on, out int good)
+    {
+        good = 0;
+        if (a == null) return "No test yet.";
+        NetResult l = b ?? a;
+        if (l.Dead) { good = -1; return "No replies at all. That server may not answer pings, or you're offline. Set the server address in Rubber-band check; 1.1.1.1 works for most people."; }
+        string cause = l.Cause(); if (cause.Length > 0) cause = "\r\n" + cause;
+        if (b == null)
+            return l.Clean ? "Your connection is steady. There's little or nothing for Game mode to fix, so any desync is most likely the game, its server or the other player."
+                : "Your connection isn't fully steady: " + F0(l.LatePct) + "% of packets were late or lost." + cause;
+        if (a.Dead) return "The first test got no replies, so there's nothing to compare with.";
+        int c = NetResult.Compare(a, b); good = c;
+        if (c > 0)
+        {
+            string how = a.LatePct - b.LatePct >= 0.5 ? "late packets went from " + F0(a.LatePct) + "% to " + F0(b.LatePct) + "%"
+                : a.Ping - b.Ping >= 1 ? "your usual ping went from " + F0(a.Ping) + " to " + F0(b.Ping) + " ms" : "your ping jumps around less (jitter " + F0(a.Jitter) + " to " + F0(b.Jitter) + " ms)";
+            return "Your connection got better: " + how + "." + (b.Clean ? " It's steady now." : cause);
+        }
+        if (c < 0) return "It got worse, not better. Something else may have started using your internet, or your connection just changed. Press Test again." + cause;
+        if (a.Clean && b.Clean) return "No real change, because your connection was already steady. There's nothing left to fix in your connection: any desync is most likely the game, its server or the other player.";
+        return "No real change. What was fixed here isn't what's causing your lag." + cause;
+    }
+
+    void ShowGameResult()
+    {
+        int good; gmVerdict.Text = gmBusy && gmBefore == null ? "Testing..." : gmBusy && gmOn && gmNow == null ? "Testing again..." : GameVerdict(gmBefore, gmNow, gmOn, out good);
+        for (int c = 0; c < 2; c++)
+        {
+            NetResult r = c == 0 ? gmBefore : gmNow; bool no = r == null || r.Dead;
+            gmCells[1, c].Text = no ? "-" : F0(r.Ping) + " ms"; gmCells[2, c].Text = no ? "-" : F0(r.Jitter) + " ms";
+            gmCells[3, c].Text = r == null ? "-" : F0(r.LatePct) + "%"; gmCells[4, c].Text = r == null ? "-" : F0(r.LostPct) + "%";
+            gmCells[5, c].Text = no ? "-" : r.RouterOk ? (r.RouterPing < 1 ? "under 1 ms" : F0(r.RouterPing) + " ms") : "no reply";
+            gmCells[3, c].ForeColor = r != null && r.LatePct >= 1 ? RedC : Ink; gmCells[4, c].ForeColor = r != null && r.LostPct > 0 ? RedC : Ink;
+        }
+        gmChart.Invalidate();
+    }
+
+    void PaintGame(object s, PaintEventArgs e)
+    {
+        Graphics g = e.Graphics; int W = gmChart.Width, H = gmChart.Height, gap = Px(20), w = (W - gap) / 2, top = Px(20), h = H - top - Px(4);
+        double mx = 40; foreach (NetResult r in new[] { gmBefore, gmNow }) if (r != null) foreach (double x in r.Rtt) mx = Math.Max(mx, x * 1.1); // same scale for both
+        mx = Math.Min(mx, 500);
+        using (SolidBrush gb = new SolidBrush(Grey)) using (SolidBrush ib = new SolidBrush(Ink)) using (SolidBrush rb2 = new SolidBrush(RedC)) using (Pen lp = new Pen(LineC)) using (Font f = new Font("Segoe UI", 8.5f))
+            for (int c = 0; c < 2; c++)
+            {
+                NetResult r = c == 0 ? gmBefore : gmNow; int x0 = c * (w + gap);
+                g.DrawString((c == 0 ? "Before" : "Now") + ": every ping, top = " + Math.Round(mx) + " ms, red = late or lost", f, gb, x0, 0);
+                g.DrawLine(lp, x0, top + h, x0 + w, top + h); g.DrawLine(lp, x0, top, x0 + w, top);
+                if (r == null) continue;
+                float bw = (float)w / r.Rtt.Length;
+                for (int i = 0; i < r.Rtt.Length; i++)
+                {
+                    double v = r.Rtt[i]; bool bad = v < 0 || v > r.Ping + 10; float bh = (float)((v < 0 ? mx : Math.Min(mx, Math.Max(1, v))) / mx * h);
+                    g.FillRectangle(bad ? rb2 : ib, x0 + i * bw, top + h - bh, Math.Max(1, bw * 0.7f), bh);
+                }
+            }
+    }
+
+    // ---------- apps using the internet ----------
+    void RefreshApps()
+    {
+        ThreadPool.QueueUserWorkItem(o =>
+        {
+            List<NetApp> l = null; try { l = NetApps.List(); } catch { }
+            Ui(() => ShowApps(l));
+        });
+    }
+    void ShowApps(List<NetApp> l)
+    {
+        gmApps.SuspendLayout();
+        List<Control> oldC = new List<Control>(); foreach (Control c in gmApps.Controls) oldC.Add(c);
+        gmApps.Controls.Clear(); foreach (Control c in oldC) c.Dispose();
+        gmApps.RowStyles.Clear(); int n = l == null ? 0 : Math.Min(12, l.Count); gmApps.RowCount = Math.Max(1, n);
+        for (int i = 0; i < n; i++)
+        {
+            NetApp a = l[i]; gmApps.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(38)));
+            gmApps.Controls.Add(new Label { Text = a.Name, UseMnemonic = false, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0), AutoEllipsis = true }, 0, i);
+            gmApps.Controls.Add(new Label { Text = a.Conns + (a.Conns == 1 ? " connection" : " connections") + (a.Note.Length > 0 ? ".  " + a.Note : ""), ForeColor = Grey, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0), AutoEllipsis = true }, 1, i);
+            if (!a.Game) { Button b = Btn("Close"); b.FlatAppearance.BorderSize = 1; b.Margin = new Padding(0, Px(2), 0, Px(2)); b.MinimumSize = new Size(Px(80), Px(32)); b.Click += (s, e) => CloseApp(a); gmApps.Controls.Add(b, 2, i); }
+        }
+        gmAppInfo.Text = l == null ? "Couldn't read the list of connections from Windows." : n == 0 ? "No other apps have open connections." : "Windows' own services aren't shown. A connection on its own doesn't mean the app is using much.";
+        gmApps.ResumeLayout();
+    }
+    void CloseApp(NetApp a)
+    {
+        if (MessageBox.Show(this, "Close " + a.Name + "?\n\nSave anything you're working on in it first.", "Desync Killer", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+        gmAppInfo.Text = "Closing " + a.Name + "...";
+        ThreadPool.QueueUserWorkItem(o =>
+        {
+            foreach (Process p in NetApps.Procs(a.Key)) { try { p.CloseMainWindow(); } catch { } p.Dispose(); } // the same as clicking its X
+            bool left = true;
+            for (int i = 0; i < 25 && left; i++) { Thread.Sleep(200); List<Process> ps = NetApps.Procs(a.Key); left = ps.Count > 0; foreach (Process p in ps) p.Dispose(); }
+            if (left) Ui(() =>
+            {
+                if (MessageBox.Show(this, a.Name + " is still running, maybe in the tray or asking you to save.\n\nForce it to close? Anything unsaved in it will be lost.", "Desync Killer", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                    foreach (Process p in NetApps.Procs(a.Key)) { try { p.Kill(); } catch { } p.Dispose(); }
+                RefreshApps();
+            });
+            else Ui(RefreshApps);
+        });
+    }
+
+    void UpdateSpeed() // real traffic counters of the network adapters in use
+    {
+        if (gmSpeedBusy) return; gmSpeedBusy = true;
+        ThreadPool.QueueUserWorkItem(o =>
+        {
+            long rx = 0, tx = 0; bool ok = false;
+            try { foreach (NetworkInterface ni in ActiveAdapters()) { IPv4InterfaceStatistics st = ni.GetIPv4Statistics(); rx += st.BytesReceived; tx += st.BytesSent; ok = true; } } catch { ok = false; }
+            double now = sw.Elapsed.TotalMilliseconds;
+            Ui(() =>
+            {
+                double ms = now - gmSpeedAt;
+                if (ok && gmRx >= 0 && rx >= gmRx && tx >= gmTx && ms > 200 && ms < 10000)
+                {
+                    double d = (rx - gmRx) * 8 / ms / 1000, u = (tx - gmTx) * 8 / ms / 1000;
+                    gmSpeed.Text = "Your whole PC right now: " + d.ToString("0.0", CultureInfo.InvariantCulture) + " Mbps down, " + u.ToString("0.0", CultureInfo.InvariantCulture) + " Mbps up";
+                    gmSpeed.ForeColor = d > 5 || u > 2 ? RedC : Ink;
+                }
+                gmRx = ok ? rx : -1; gmTx = tx; gmSpeedAt = now;
+            });
+            gmSpeedBusy = false;
+        });
     }
 
     // ---------- Wave creator ----------
@@ -3484,7 +4132,7 @@ static class Program
 {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
-    public static int StartMode;
+    public static int StartMode = 7;
     public static bool Background;
     public static double CpuWarnTest = -1; // testing aid: --cpuwarn=N lowers the warning threshold
 
@@ -3495,6 +4143,7 @@ static class Program
         {
             if (a.StartsWith("--mode=")) int.TryParse(a.Substring(7), out StartMode);
             if (a == "--background") Background = true;
+            if (a.StartsWith("--gm-helper=")) { DownloadPause.RunHelper(a.Substring(12)); return; }
             if (a.StartsWith("--cpuwarn=")) double.TryParse(a.Substring(10), NumberStyles.Float, CultureInfo.InvariantCulture, out CpuWarnTest);
         }
         try { if (Environment.OSVersion.Version.Major >= 6) SetProcessDPIAware(); } catch { }
