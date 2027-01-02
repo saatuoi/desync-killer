@@ -27,7 +27,7 @@ using System.Text;
 [assembly: AssemblyTitle("Desync Killer")]
 [assembly: AssemblyProduct("Desync Killer")]
 [assembly: AssemblyDescription("Connection tests and fixes for gaming, and a network desync simulator")]
-[assembly: AssemblyVersion("6.1.0.0")]
+[assembly: AssemblyVersion("6.2.0.0")]
 
 class Snap { public int Seq; public double T, Th, W, A, Vm, K2, Vbar, TauD, Vbar2, TauD2, Sv2; public bool Wave, Dec, Dec2; }
 class Ev { public double When; public Action Fn; public long N; }
@@ -1354,7 +1354,7 @@ class NetResult
             : n + "So most of it starts past your router: your internet provider, or something filling up your internet.";
     }
 
-    public static NetResult Measure(IPAddress host, IPAddress router, int seconds, Action<int> secondsLeft, Func<bool> cancel)
+    public static NetResult Measure(IPAddress host, IPAddress router, int seconds, Action<int> secondsLeft, Func<bool> cancel, Func<bool> finish = null, double[] sentAt = null)
     {
         int n = seconds * 20; double[] a = new double[n], b = router != null ? new double[n] : null;
         for (int i = 0; i < n; i++) { a[i] = -1; if (b != null) b[i] = -1; }
@@ -1373,6 +1373,8 @@ class NetResult
         for (int i = 0; i < n; i++)
         {
             if (cancel()) return null;
+            if (finish != null && finish()) { n = i; break; } // enough seen: keep what we have
+            if (sentAt != null) sentAt[i] = w.Elapsed.TotalSeconds;
             if (routerOn && i == 40) lock (lk) { routerOn = false; for (int k = 0; k < 20; k++) if (b[k] >= 0) routerOn = true; } // some routers ignore pings: stop asking
             send(host, a, i); if (routerOn) send(router, b, i);
             if (i % 20 == 0) secondsLeft(seconds - i / 20);
@@ -1380,7 +1382,90 @@ class NetResult
         }
         for (int i = 0; i < 24 && Volatile.Read(ref open) > 0; i++) Thread.Sleep(50);
         lock (lk) closed = true;
+        if (n < a.Length) { Array.Resize(ref a, n); if (b != null) Array.Resize(ref b, n); }
         return From(a, b, 60);
+    }
+}
+
+// Lag under load (bufferbloat): how much your ping grows while your internet is full.
+// The app only watches: a speed test in the browser makes the traffic, and the network adapter's own counters say when.
+class LoadLag
+{
+    public struct Load { public double T, Down, Up; }   // seconds since the start, Mbps
+    public double[] Ping = new double[3], Worst = new double[3], Lost = new double[3], Mbps = new double[3], Router = new double[3]; // 0 idle, 1 downloading, 2 uploading
+    public int[] N = new int[3]; public bool BusyAtStart;
+    public const double IdleSec = 6;
+
+    public static LoadLag From(double[] rtt, double[] router, double[] at, List<Load> loads)
+    {
+        LoadLag r = new LoadLag(); double pd = 0, pu = 0, id = 0; int ni = 0;
+        foreach (Load l in loads)
+        {
+            if (l.T < IdleSec) { id += l.Down + l.Up; ni++; continue; }
+            if (l.Down > l.Up) pd = Math.Max(pd, l.Down); else pu = Math.Max(pu, l.Up); // small replies during a download aren't an upload
+        }
+        r.BusyAtStart = ni > 0 && id / ni > 3;
+        List<double>[] ok = new List<double>[3], ro = new List<double>[3]; int[] lost = new int[3];
+        for (int k = 0; k < 3; k++) { ok[k] = new List<double>(); ro[k] = new List<double>(); }
+        int j = 0;
+        for (int i = 0; i < rtt.Length; i++)
+        {
+            int k = -1;
+            if (at[i] < IdleSec) k = 0;
+            else
+            {
+                while (j < loads.Count - 1 && loads[j].T < at[i]) j++;
+                if (loads.Count > 0) k = Phase(loads[j], Math.Max(5, pd * 0.5), Math.Max(1, pu * 0.5));
+                if (k == 0) k = -1; // between the two halves of a speed test: neither idle nor loaded
+            }
+            if (k < 0) continue;
+            r.N[k]++; if (rtt[i] < 0) lost[k]++; else ok[k].Add(rtt[i]);
+            if (router != null && router[i] >= 0) ro[k].Add(router[i]);
+        }
+        for (int k = 0; k < 3; k++)
+        {
+            if (r.N[k] > 0) r.Lost[k] = 100.0 * lost[k] / r.N[k];
+            r.Ping[k] = Pick(ok[k], 0.5); r.Worst[k] = Pick(ok[k], 0.95); r.Router[k] = ro[k].Count * 2 >= r.N[k] ? Pick(ro[k], 0.5) : -1;
+        }
+        r.Mbps[1] = Typical(loads, 1, pd, pu); r.Mbps[2] = Typical(loads, 2, pd, pu);
+        return r;
+    }
+    public static int Phase(Load l, double needDown, double needUp) { return l.Down > l.Up ? (l.Down >= needDown ? 1 : 0) : l.Up >= needUp ? 2 : 0; }
+    static double Typical(List<Load> loads, int phase, double pd, double pu)
+    {
+        List<double> v = new List<double>(); foreach (Load l in loads) if (l.T >= IdleSec && Phase(l, Math.Max(5, pd * 0.5), Math.Max(1, pu * 0.5)) == phase) v.Add(phase == 1 ? l.Down : l.Up);
+        return Pick(v, 0.5);
+    }
+    static double Pick(List<double> v, double q) { if (v.Count == 0) return -1; v.Sort(); return v[(int)Math.Min(v.Count - 1, v.Count * q)]; }
+
+    public bool Has(int k) { return N[k] >= 40 && Ping[k] >= 0; }   // at least 2 seconds of pings
+    public double Rise(int k) { return Math.Max(0, Ping[k] - Ping[0]); }
+    static string F(double v) { return v.ToString(v < 10 ? "0.#" : "0", CultureInfo.InvariantCulture); }
+    public string Verdict()
+    {
+        if (!Has(0)) return "No replies before the test started, so there's nothing to compare with. Check that you're online and try again.";
+        if (!Has(1) && !Has(2)) return "I didn't see a speed test running. Press GO on the website after it opens, and use the same PC and internet.";
+        int w = Has(1) && (!Has(2) || Rise(1) >= Rise(2)) ? 1 : 2; double up = Rise(w); string when = w == 1 ? "downloading" : "uploading";
+        string t = up < 10 ? "Great: your ping hardly changes when your internet is full (+" + F(up) + " ms). Bufferbloat isn't your problem."
+            : up < 30 ? "Fine: +" + F(up) + " ms while " + when + ". You might notice it in a close fight, but it isn't a big problem."
+            : up < 60 ? "Noticeable: +" + F(up) + " ms while " + when + ". Games will feel worse when something is using your internet."
+            : "Bad: +" + F(up) + " ms while " + when + ". This is bufferbloat, and it can cause real lag and rubber-banding whenever someone is " + when + ".";
+        if (up >= 30)
+        {
+            bool known = Router[0] >= 0 && Router[w] >= 0;
+            if (known && Router[w] - Router[0] >= up * 0.5) t += "\r\nIt builds up on your Wi-Fi, before your router. Use a cable or 5 GHz. A router setting like SQM won't fix this part.";
+            else
+            {
+                t += known ? "\r\nIt builds up past your Wi-Fi, where your router meets your provider." : "";
+                t += "\r\nThe fix is SQM or Smart Queue in your router's settings.";
+                if (Has(1) && Has(2)) t += " Good starting limits for your speeds: " + F(Mbps[1] * 0.9) + " Mbps down and " + F(Mbps[2] * 0.9) + " Mbps up.";
+                t += " Without it, pause downloads and uploads while you play.";
+            }
+        }
+        for (int k = 1; k < 3; k++) if (Has(k) && Lost[k] >= 2) t += "\r\n" + F(Lost[k]) + "% of packets were lost while " + (k == 1 ? "downloading" : "uploading") + ".";
+        if (!Has(1)) t += "\r\nNo download was seen, so this only covers uploading."; if (!Has(2)) t += "\r\nNo upload was seen, so this only covers downloading. Let the speed test finish next time.";
+        if (BusyAtStart) t += "\r\nSomething was already using your internet before the test, so the real rise may be bigger.";
+        return t;
     }
 }
 
@@ -1735,7 +1820,7 @@ class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Desync Killer"); } }
     TableLayoutPanel rootT;
-    const string AppVersion = "6.1";
+    const string AppVersion = "6.2";
     static readonly string[,] Links = {
         { "X  (Twitter)", "@sokeethh", "https://x.com/sokeethh" },
         { "YouTube", "@saatuoi", "https://www.youtube.com/@saatuoi" },
@@ -3535,7 +3620,7 @@ class MainForm : Form
     readonly WifiSteady wifi = new WifiSteady();
     bool gmOn, gmWantWifi = true, gmWantPause = true, gmRepair; volatile bool gmBusy, gmCancel; int gmRun;
     NetResult gmBefore, gmNow; string gmWifiText = "", gmPauseErr;
-    Button gmBtn, gmTest, gmFair; Label gmAdvice; Label gmState, gmVerdict, gmWifiLbl, gmPauseLbl, gmSpeed, gmAppInfo; CheckBox gmWifiBox, gmPauseBox;
+    Button gmBtn, gmTest, gmFair, gmLoadBtn; Label gmLoadText; Label[,] gmLoadCells; volatile bool gmLoading, gmLoadEnd; Label gmAdvice; Label gmState, gmVerdict, gmWifiLbl, gmPauseLbl, gmSpeed, gmAppInfo; CheckBox gmWifiBox, gmPauseBox;
     DBPanel gmChart; Label[,] gmCells; TableLayoutPanel gmApps;
     long gmRx = -1, gmTx; double gmSpeedAt; volatile bool gmSpeedBusy;
 
@@ -3584,6 +3669,23 @@ class MainForm : Form
         gmChart = new DBPanel { Width = W, Height = Px(130), BackColor = BG, Margin = new Padding(0, Px(8), 0, 0) };
         gmChart.Paint += PaintGame; v.Controls.Add(gmChart);
 
+        v.Controls.Add(new Label { Text = "Lag under load (bufferbloat)", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(18), 0, Px(2)) });
+        v.Controls.Add(new Label { Text = "Shows how much your ping jumps when your internet is full, like when someone downloads a game. It opens speedtest.net in your browser to fill your internet, and measures your real ping while that runs.", ForeColor = Grey, AutoSize = true, MaximumSize = new Size(W, 0), Margin = new Padding(Px(2), 0, 0, Px(6)) });
+        gmLoadBtn = Btn("Start load test"); gmLoadBtn.FlatAppearance.BorderSize = 1; gmLoadBtn.Click += (s, e) => { if (gmLoading) gmLoadEnd = true; else if (!gmBusy) RunLoad(); }; v.Controls.Add(gmLoadBtn);
+        gmLoadText = new Label { AutoSize = true, MaximumSize = new Size(W, 0), Font = new Font("Segoe UI", 11f, FontStyle.Bold), Margin = new Padding(Px(2), Px(4), 0, Px(6)), Text = "No test yet." };
+        v.Controls.Add(gmLoadText);
+        TableLayoutPanel lt = new TableLayoutPanel { ColumnCount = 4, RowCount = 6, Width = W, Height = Px(28) * 6, Margin = new Padding(0) };
+        lt.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40)); for (int c = 0; c < 3; c++) lt.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+        string[] ln = { "", "Usual ping", "Slowest 5% of pings", "Lost packets", "Ping to your own router", "Speed" }, lc = { "Quiet", "Downloading", "Uploading" };
+        gmLoadCells = new Label[6, 3];
+        for (int r = 0; r < 6; r++)
+        {
+            lt.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(28)));
+            lt.Controls.Add(new Label { Text = ln[r], ForeColor = Grey, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0) }, 0, r);
+            for (int c = 0; c < 3; c++) { gmLoadCells[r, c] = new Label { Text = r == 0 ? lc[c] : "-", ForeColor = r == 0 ? Grey : Ink, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight, Margin = new Padding(0) }; lt.Controls.Add(gmLoadCells[r, c], c + 1, r); }
+        }
+        v.Controls.Add(lt);
+
         v.Controls.Add(new Label { Text = "Apps using the internet", Font = new Font("Segoe UI", 14f, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, Px(18), 0, Px(2)) });
         gmSpeed = new Label { AutoSize = true, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Margin = new Padding(Px(2), 0, 0, Px(2)), Text = "Your whole PC right now: measuring..." };
         v.Controls.Add(gmSpeed);
@@ -3609,6 +3711,7 @@ class MainForm : Form
     void GameOff()
     {
         bool was = gmOn; gmCancel = true; gmRun++; gmBusy = false; gmOn = false;
+        if (gmLoading) { gmLoading = false; gmLoadText.Text = "Cancelled."; }
         wifi.TurnOff(); DownloadPause.TurnOff(); gmRepair = false; gmWifiText = ""; gmPauseErr = null; SaveSettings();
         gmState.ForeColor = Ink; gmState.Text = was ? "Off. Your Wi-Fi settings are back to how they were, and downloads can run again." : "Cancelled. Nothing was changed.";
         ShowGameParts(); ShowGameResult();
@@ -3715,6 +3818,81 @@ class MainForm : Form
             string t = WifiSteady.Advice(ch, mb); Ui(() => gmAdvice.Text = t);
         });
     }
+    // total bytes in and out of the adapters in use
+    static bool ReadTraffic(out long rx, out long tx)
+    {
+        rx = tx = 0; bool ok = false;
+        try { foreach (NetworkInterface ni in ActiveAdapters()) { IPv4InterfaceStatistics st = ni.GetIPv4Statistics(); rx += st.BytesReceived; tx += st.BytesSent; ok = true; } } catch { return false; }
+        return ok;
+    }
+    static void OpenSpeedTest() { Process.Start(new ProcessStartInfo("https://www.speedtest.net/") { UseShellExecute = true }); }
+
+    void RunLoad()
+    {
+        if (MessageBox.Show(this, "This opens speedtest.net in your browser. When it does, press GO there and let it finish. The app measures your ping while it runs.\n\nA speed test fills your internet for about 30 seconds and can use several hundred MB, or more on a very fast connection. Don't run it during a match, or on a connection with a data limit.", "Desync Killer", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+        int run = ++gmRun; gmBusy = gmLoading = true; gmCancel = gmLoadEnd = false; string host = rbHost != null && rbHost.Text.Trim().Length > 0 ? rbHost.Text.Trim() : "1.1.1.1";
+        ShowGameParts(); gmLoadText.Text = "Step 1 of 2: measuring your quiet ping...";
+        Func<bool> stop = () => gmCancel || run != gmRun;
+        List<LoadLag.Load> loads = new List<LoadLag.Load>(); object lk = new object(); Stopwatch w = new Stopwatch(); bool over = false;
+        double downSec = 0, upSec = 0, quiet = 0;
+        Thread th = new Thread(() =>
+        {
+            try
+            {
+                IPAddress ip; if (!IPAddress.TryParse(host, out ip)) ip = Dns.GetHostAddresses(host)[0];
+                IPAddress router = RouterAddress(); const int max = 150; double[] at = new double[max * 20];
+                w.Start();
+                Thread watch = new Thread(() =>
+                {
+                    Queue<double[]> q = new Queue<double[]>(); bool opened = false;
+                    while (!stop() && !Volatile.Read(ref over))
+                    {
+                        long rx, tx; double t = w.Elapsed.TotalSeconds;
+                        if (ReadTraffic(out rx, out tx))
+                        {
+                            q.Enqueue(new double[] { t, rx, tx }); while (q.Count > 5) q.Dequeue(); // speed over about the last second
+                            double[] a = q.Peek(); double dt = t - a[0];
+                            if (dt > 0.2 && rx >= a[1] && tx >= a[2])
+                            {
+                                LoadLag.Load l = new LoadLag.Load { T = t - dt / 2, Down = (rx - a[1]) * 8 / dt / 1e6, Up = (tx - a[2]) * 8 / dt / 1e6 };
+                                lock (lk) loads.Add(l);
+                                if (t > LoadLag.IdleSec)
+                                {
+                                    int ph = LoadLag.Phase(l, 5, 1); if (ph == 1) downSec += 0.25; if (ph == 2) upSec += 0.25; quiet = ph == 0 ? quiet + 0.25 : 0;
+                                    if (downSec >= 5 && upSec >= 5 && quiet >= 3) gmLoadEnd = true; // the speed test is finished
+                                }
+                            }
+                            else if (rx < a[1] || tx < a[2]) q.Clear(); // the counter started over
+                        }
+                        if (!opened && t >= LoadLag.IdleSec) { opened = true; Ui(() => { if (stop()) return; try { OpenSpeedTest(); } catch { gmLoadText.Text = "Couldn't open your browser. Open speedtest.net yourself and press GO."; } }); }
+                        if (opened) { string m = "Step 2 of 2: press GO on speedtest.net and let it finish.  Seen so far: download " + (int)downSec + " s, upload " + (int)upSec + " s"; Ui(() => { if (!stop() && gmLoading) gmLoadText.Text = m; }); }
+                        Thread.Sleep(250);
+                    }
+                });
+                watch.IsBackground = true; watch.Start();
+                NetResult r = NetResult.Measure(ip, router, max, s => { }, stop, () => gmLoadEnd, at);
+                Volatile.Write(ref over, true); watch.Join(2000);
+                if (r == null || stop()) return;
+                LoadLag res; lock (lk) res = LoadLag.From(r.Rtt, r.Router, at, loads);
+                Ui(() => { if (!stop()) LoadDone(res); });
+            }
+            catch (Exception ex) { Volatile.Write(ref over, true); string m = ex.Message; Ui(() => { if (stop()) return; gmBusy = gmLoading = false; gmLoadText.Text = "Couldn't run the test: " + m; ShowGameParts(); }); }
+        });
+        th.IsBackground = true; th.Start();
+    }
+    void LoadDone(LoadLag r)
+    {
+        gmBusy = gmLoading = false; ShowGameParts(); gmLoadText.Text = r.Verdict();
+        for (int k = 0; k < 3; k++)
+        {
+            bool has = r.Has(k); Color bad = has && k > 0 && r.Rise(k) >= 30 ? RedC : Ink;
+            gmLoadCells[1, k].Text = !has ? "-" : F0(r.Ping[k]) + " ms" + (k > 0 ? " (+" + F0(r.Rise(k)) + ")" : ""); gmLoadCells[1, k].ForeColor = bad;
+            gmLoadCells[2, k].Text = !has ? "-" : F0(r.Worst[k]) + " ms";
+            gmLoadCells[3, k].Text = !has ? "-" : F0(r.Lost[k]) + "%"; gmLoadCells[3, k].ForeColor = has && r.Lost[k] >= 2 ? RedC : Ink;
+            gmLoadCells[4, k].Text = !has ? "-" : r.Router[k] < 0 ? "no reply" : r.Router[k] < 1 ? "under 1 ms" : F0(r.Router[k]) + " ms";
+            gmLoadCells[5, k].Text = k == 0 || !has ? "-" : F0(r.Mbps[k]) + " Mbps";
+        }
+    }
     static string TryPause() { try { return DownloadPause.TurnOn(); } catch (Exception ex) { return "Couldn't pause: " + ex.Message; } }
 
     void GameDone(string host)
@@ -3732,6 +3910,7 @@ class MainForm : Form
         gmWifiBox.AutoCheck = gmPauseBox.AutoCheck = !gmOn && !gmBusy; // not Enabled = false: Windows would draw the text in black
         gmWifiBox.ForeColor = gmPauseBox.ForeColor = gmOn || gmBusy ? Grey : Ink;
         gmFair.Visible = gmOn && wifi.On; gmFair.Enabled = !gmBusy;
+        gmLoadBtn.Text = gmLoading ? "Finish now" : "Start load test"; gmLoadBtn.Enabled = gmLoading || !gmBusy;
         gmWifiLbl.Text = gmOn ? gmWifiText.TrimEnd('.', ' ') + "." : "Both can cause ping spikes. Only matters on Wi-Fi, and it's undone when you turn Game mode off.";
         gmPauseLbl.Text = !gmOn ? "Needs admin permission. Downloads start again when you turn Game mode off or close the app." : PauseText();
     }
